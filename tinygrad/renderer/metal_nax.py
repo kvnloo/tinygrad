@@ -120,3 +120,133 @@ def nax_dot(x:Tensor, w:Tensor, dtype:DTypeLike|None) -> Tensor|None:
   xa = x if x.ndim == 3 else x.reshape(bs, M, K)
   wb = w if w.ndim == 3 else w.reshape(bs, K, N)
   return _mm(xa, wb, out_dtype, M, N, K, bs).reshape(*x.shape[:-2], M, N)
+
+# ***** fused attention *****
+# softmax(q @ k^T * scale [+ causal mask]) @ v in one kernel with an online softmax, so the (Lq, Lk) score matrix never
+# reaches memory. every simdgroup owns BQ query rows and walks the keys BK at a time: S = Q K^T into a float cooperative
+# tensor, row max/sum with reduce_rows, P in half fed straight back as the left input of O += P V.
+# cooperative inputs and row maps only exist for single simdgroup ops, so the threadgroup is SG independent simdgroups.
+
+def _attn_msl(tin:str, LQ:int, LK:int, D:int, DV:int, BQ:int, BK:int, SG:int, causal:bool, scale:float) -> str:
+  code = f"""{{
+  using namespace mpp::tensor_ops;
+  constexpr int LQ = {LQ}, LK = {LK}, D = {D}, DV = {DV}, BQ = {BQ}, BK = {BK};
+  // the softmax runs in base 2, so the score scale carries log2(e)
+  constexpr float SCALE = {scale!r}f;
+  threadgroup float rowbuf[{SG}][BQ];
+  const int sg = (@L@) / 32;
+  const int q0 = ((@GQ@) * {SG} + sg) * BQ;
+  if (q0 < LQ) {{
+    tensor<device {tin}, dextents<int,2>, tensor_inline> Q(@Q@, dextents<int,2>(D, LQ), array<int,2>{{1, D}});
+    tensor<device {tin}, dextents<int,2>, tensor_inline> K(@K@, dextents<int,2>(D, LK), array<int,2>{{1, D}});
+    tensor<device {tin}, dextents<int,2>, tensor_inline> V(@V@, dextents<int,2>(DV, LK), array<int,2>{{1, DV}});
+    tensor<device {tin}, dextents<int,2>, tensor_inline> O(@O@, dextents<int,2>(DV, LQ), array<int,2>{{1, DV}});
+    // a static inner dimension has to be a multiple of 16
+    constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D % 16 == 0 ? D : static_cast<int>(dynamic_extent), false, true, false);
+    // P@V adds into the running output, Q@K^T overwrites the scores
+    constexpr auto pv_desc = matmul2d_descriptor(BQ, DV, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto mQ = Q.slice(0, q0);
+    using KT = decltype(K.slice(0, 0));
+    using VT = decltype(V.slice(0, 0));
+    auto S = qk_op.get_destination_cooperative_tensor<decltype(mQ), KT, float>();
+    auto P = qk_op.get_destination_cooperative_tensor<decltype(mQ), KT, {tin}>();
+    auto m = qk_op.get_row_reduction_destination_cooperative_tensor<decltype(mQ), KT, float>();
+    auto l = qk_op.get_row_reduction_destination_cooperative_tensor<decltype(mQ), KT, float>();
+    auto bm = qk_op.get_row_reduction_destination_cooperative_tensor<decltype(mQ), KT, float>();
+    auto bs = qk_op.get_row_reduction_destination_cooperative_tensor<decltype(mQ), KT, float>();
+    using PT = decltype(pv_op.get_left_input_cooperative_tensor<{tin}, {tin}, float>(P));
+    auto Oc = pv_op.get_destination_cooperative_tensor<PT, VT, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < m.get_capacity(); ++i) if (m.is_valid_element(i)) {{ m[i] = -INFINITY; l[i] = 0; }}
+    #pragma unroll
+    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) if (Oc.is_valid_element(i)) Oc[i] = 0;
+    threadgroup float *rb = rowbuf[sg];
+    const int kend = {"min(LK, q0 + BQ)" if causal else "LK"};
+    for (int k0 = 0; k0 < kend; k0 += BK) {{
+      auto mK = K.slice(0, k0);
+      auto mV = V.slice(0, k0);
+      qk_op.run(mQ, mK, S);
+      // keys past the end (and above the diagonal when causal) drop out of the softmax
+      #pragma unroll
+      for (uint16_t i = 0; i < S.get_capacity(); ++i) if (S.is_valid_element(i)) {{
+        auto idx = S.get_multidimensional_index(i);
+        const int col = k0 + idx[0];
+        const bool keep = col < LK{" && col <= q0 + idx[1]" if causal else ""};
+        S[i] = keep ? S[i] * SCALE : -INFINITY;
+      }}
+      reduce_rows(S, bm, reduction_operation::max, -INFINITY);
+      // new running max; the old sum and output are rescaled by alpha = exp2(m_old - m_new)
+      #pragma unroll
+      for (uint16_t i = 0; i < m.get_capacity(); ++i) if (m.is_valid_element(i)) {{
+        const float mn = max(m[i], bm[i]);
+        bm[i] = (m[i] == -INFINITY) ? 0.0f : exp2(m[i] - mn);
+        m[i] = mn;
+      }}
+      for (auto it = S.begin(); it != S.end(); it++) {{
+        auto mit = m.map_iterator(it);
+        *it = (*mit == -INFINITY) ? 0.0f : exp2(*it - *mit);
+      }}
+      reduce_rows(S, bs, reduction_operation::sum, 0.0f);
+      #pragma unroll
+      for (uint16_t i = 0; i < l.get_capacity(); ++i) if (l.is_valid_element(i)) {{
+        l[i] = l[i] * bm[i] + bs[i];
+        rb[bm.get_multidimensional_index(i)[0]] = bm[i];
+      }}
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint16_t i = 0; i < Oc.get_capacity(); ++i) if (Oc.is_valid_element(i)) Oc[i] *= rb[Oc.get_multidimensional_index(i)[1]];
+      #pragma unroll
+      for (uint16_t i = 0; i < S.get_capacity(); ++i) if (S.is_valid_element(i)) P[i] = ({tin})S[i];
+      auto Pin = pv_op.get_left_input_cooperative_tensor<{tin}, {tin}, float>(P);
+      pv_op.run(Pin, mV, Oc);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    #pragma unroll
+    for (uint16_t i = 0; i < l.get_capacity(); ++i) if (l.is_valid_element(i)) rb[l.get_multidimensional_index(i)[0]] = 1.0f / l[i];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    auto Oo = pv_op.get_destination_cooperative_tensor<PT, VT, {tin}>();
+    #pragma unroll
+    for (uint16_t i = 0; i < Oc.get_capacity(); ++i) if (Oc.is_valid_element(i)) Oo[i] = ({tin})(Oc[i] * rb[Oc.get_multidimensional_index(i)[1]]);
+    Oo.store(O.slice(0, q0));
+  }}
+}}"""
+  code = code.replace("{", "{{").replace("}", "}}")
+  for i,tok in enumerate(("@O@", "@Q@", "@K@", "@V@", "@GQ@", "@L@")): code = code.replace(tok, "{"+str(i)+"}")
+  return code
+
+ATTN_BQ, ATTN_BK, ATTN_SG = 16, 32, 2
+
+def _attn_kernel(tin:DType, bh:int, LQ:int, LK:int, D:int, DV:int, causal:bool):
+  BQ, BK, SG = ATTN_BQ, ATTN_BK, ATTN_SG
+  def fxn(O:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
+    code = _attn_msl(NAX_IN[tin], LQ, LK, D, DV, BQ, BK, SG, causal, math.log2(math.e) / math.sqrt(D))
+    b = UOp.range(bh, 0, AxisType.GLOBAL)
+    gq = UOp.range(math.ceil(LQ/(BQ*SG)), 1, AxisType.GLOBAL)
+    lid = UOp.range(32*SG, 2, AxisType.LOCAL)
+    o, q, k, v = O.flatten(), Q.flatten(), K.flatten(), V.flatten()
+    call = UOp.native(code, fmt=True).call(o.index(b*(LQ*DV)), q.index(b*(LQ*D)), k.index(b*(LK*D)), v.index(b*(LK*DV)), gq, lid)
+    name = f"nax_attn{'_causal'*causal}_{LQ}_{LK}_{D}_{DV}"
+    return o.after(call.end(b, gq, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
+  return fxn
+
+def nax_sdpa(q:Tensor, k:Tensor, v:Tensor, attn_mask, dropout_p:float, is_causal:bool, reference) -> Tensor|None:
+  """fused attention on the neural accelerators, or None when this call does not qualify. reference(q, k, v) is the
+  unfused definition, its gradient is the backward"""
+  if attn_mask is not None or dropout_p != 0.0 or q.ndim < 2 or not (q.dtype == k.dtype == v.dtype) or q.dtype not in NAX_IN: return None
+  if not (q.device == k.device == v.device) or not all(all_int(t.shape) for t in (q, k, v)) or not nax_supported(q.device): return None
+  if q.ndim != k.ndim or k.ndim != v.ndim or not (q.shape[:-2] == k.shape[:-2] == v.shape[:-2]): return None
+  (LQ, D), (LK, DK), (LV, DV) = q.shape[-2:], k.shape[-2:], v.shape[-2:]
+  # the output accumulator is BQ x DV floats per simdgroup, and BQ query rows is the smallest tile
+  if D != DK or LK != LV or LK < 1 or LQ < ATTN_BQ or D > 256 or DV > 256: return None
+  from tinygrad.tensor import Tensor
+  bh = prod(q.shape[:-2])
+  qc, kc, vc = q.reshape(bh, LQ, D).contiguous(), k.reshape(bh, LK, D).contiguous(), v.reshape(bh, LK, DV).contiguous()
+  def grad_fxn(grad:UOp, call:UOp):
+    tq, tk, tv = (Tensor(u) for u in call.src[2:5])
+    out = reference(tq, tk, tv)
+    return (None, *(g.uop for g in out.gradient(tq, tk, tv, gradient=Tensor(grad).reshape(out.shape))))
+  out = Tensor.invalids(bh, LQ, DV, dtype=q.dtype, device=q.device)
+  out = out.custom_kernel(qc, kc, vc, fxn=_attn_kernel(q.dtype, bh, LQ, LK, D, DV, is_causal), grad_fxn=grad_fxn)[0]
+  return out.reshape(*q.shape[:-1], DV)

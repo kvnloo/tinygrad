@@ -73,5 +73,76 @@ class TestNAXMatmul(unittest.TestCase):
       a.assign(Tensor.randn(129, 257, dtype=dtypes.half)).realize()
       self._close(f(a, b), _np(a) @ _np(b), dtypes.half)
 
+@unittest.skipUnless(nax_supported(Device.DEFAULT), "needs Apple10+ neural accelerators")
+class TestNAXSDPA(unittest.TestCase):
+  @staticmethod
+  def _ref(q, k, v, causal=False):
+    # float64 numpy softmax(q k^T / sqrt(d)) v, k and v already expanded to q's head count
+    s = q @ _T(k) / np.sqrt(q.shape[-1])
+    if causal: s = np.where(np.tril(np.ones(s.shape[-2:], dtype=bool)), s, -np.inf)
+    s = np.exp(s - s.max(-1, keepdims=True))
+    return (s / s.sum(-1, keepdims=True)) @ v
+
+  def _check(self, B, H, HK, LQ, LK, D, DV, dt, causal):
+    q, k, v = (Tensor.randn(B, h, L, d, dtype=dt).realize() for h, L, d in ((H, LQ, D), (HK, LK, D), (HK, LK, DV)))
+    out = q.scaled_dot_product_attention(k, v, is_causal=causal, enable_gqa=H != HK)
+    self.assertEqual(out.dtype, dt)
+    kn, vn = (np.repeat(_np(t), H // HK, axis=1) for t in (k, v))
+    ref = self._ref(_np(q), kn, vn, causal)
+    np.testing.assert_allclose(_np(out), ref, atol=2e-2 if dt == dtypes.bfloat16 else 4e-3, rtol=0)
+
+  def test_uses_nax(self):
+    q, k, v = (Tensor.randn(1, 2, 64, 64, dtype=dtypes.half).realize() for _ in range(3))
+    self.assertTrue(any(n.startswith("nax_attn") for n in _nax_kernels(q.scaled_dot_product_attention(k, v))))
+    with Context(NAX=0): self.assertFalse(_nax_kernels(q.scaled_dot_product_attention(k, v)))
+
+  def test_shapes(self):
+    for dt in (dtypes.half, dtypes.bfloat16):
+      for causal in (False, True):
+        for (B, H, HK, LQ, LK, D, DV) in ((1, 2, 2, 64, 64, 64, 64), (2, 3, 3, 100, 100, 64, 64), (1, 4, 4, 129, 129, 128, 128),
+                                          (1, 2, 2, 37, 211, 64, 64), (1, 2, 2, 211, 37, 64, 64), (1, 8, 2, 77, 77, 64, 64),
+                                          (1, 2, 2, 48, 48, 80, 80), (1, 2, 2, 40, 40, 64, 96)):
+          if causal and LQ != LK: continue
+          with self.subTest(dt=dt, causal=causal, shape=(B, H, HK, LQ, LK, D, DV)): self._check(B, H, HK, LQ, LK, D, DV, dt, causal)
+
+  def test_fallbacks(self):
+    q, k, v = (Tensor.randn(1, 2, 48, 64, dtype=dtypes.half).realize() for _ in range(3))
+    mask = Tensor.randn(1, 1, 48, 48, dtype=dtypes.half).realize()
+    self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(q.scaled_dot_product_attention(k, v, attn_mask=mask))))
+    # fewer than 16 queries, float inputs and a training dropout stay on the generic path
+    qs = Tensor.randn(1, 2, 8, 64, dtype=dtypes.half).realize()
+    self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(qs.scaled_dot_product_attention(k, v))))
+    qf, kf, vf = (Tensor.randn(1, 2, 48, 64).realize() for _ in range(3))
+    self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(qf.scaled_dot_product_attention(kf, vf))))
+    with Context(TRAINING=1):
+      self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(q.scaled_dot_product_attention(k, v, dropout_p=0.1))))
+    # dropout_p is a no-op outside of training, so that call is still fused and exact
+    out = q.scaled_dot_product_attention(k, v, dropout_p=0.1)
+    np.testing.assert_allclose(_np(out), self._ref(_np(q), _np(k), _np(v)), atol=4e-3, rtol=0)
+    # a masked call keeps its semantics
+    with Context(NAX=0): want = q.scaled_dot_product_attention(k, v, attn_mask=mask).numpy()
+    np.testing.assert_allclose(q.scaled_dot_product_attention(k, v, attn_mask=mask).float().numpy(), want, atol=4e-3, rtol=0)
+
+  def test_grad(self):
+    for causal in (False, True):
+      with self.subTest(causal=causal):
+        q0, k0, v0 = (Tensor.randn(1, 2, 48, 64, dtype=dtypes.half).realize() for _ in range(3))
+        grads = []
+        for nax in (1, 0):
+          with Context(NAX=nax):
+            q, k, v = (Tensor(t.numpy(), dtype=dtypes.half).realize() for t in (q0, k0, v0))
+            q.scaled_dot_product_attention(k, v, is_causal=causal).float().square().sum().backward()
+            grads.append([_np(t.grad) for t in (q, k, v)])
+        for a, b in zip(*grads):
+          np.testing.assert_allclose(a / max(np.abs(b).max(), 1e-6), b / max(np.abs(b).max(), 1e-6), atol=2e-2, rtol=0)
+
+  def test_jit(self):
+    q, k, v = (Tensor.randn(1, 2, 100, 64, dtype=dtypes.half).realize() for _ in range(3))
+    @TinyJit
+    def f(q, k, v): return q.scaled_dot_product_attention(k, v, is_causal=True).realize()
+    for _ in range(4):
+      q.assign(Tensor.randn(1, 2, 100, 64, dtype=dtypes.half)).realize()
+      np.testing.assert_allclose(_np(f(q, k, v)), self._ref(_np(q), _np(k), _np(v), True), atol=4e-3, rtol=0)
+
 if __name__ == "__main__":
   unittest.main()

@@ -6,7 +6,7 @@ from typing import Callable, cast, ParamSpec, TypeVar, TYPE_CHECKING
 if TYPE_CHECKING: import numpy
 from tinygrad.dtype import DType, DTypeLike, dtypes, ConstType, least_upper_dtype, to_dtype, _from_np_dtype, _to_np_dtype, PyConst, AddrSpace
 from tinygrad.helpers import all_int, getenv, fetch, PROFILE, TracingKey, is_numpy_ndarray, prod, canonicalize_device_name, VALIDATE_WITH_CPU
-from tinygrad.helpers import Context, cpu_profile, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device
+from tinygrad.helpers import Context, cpu_profile, disable_gc, VIZ, CAPTURING, is_disk_device, canonicalize_device, TRAINING
 from tinygrad.uop.ops import UOp, Ops, Variable, ConstLike, PatternMatcher, UPat, GroupOp, graph_rewrite, rewrite_group, pm_drop_after
 from tinygrad.uop.ops import KernelInfo, AxisType
 from tinygrad.mixin import Mixin
@@ -14,7 +14,7 @@ from tinygrad.codegen import create_linear, contiguous_mops_to_view
 from tinygrad.engine.realize import run_linear, capturing, link_linear
 from tinygrad.codegen.compile import compile_linear, get_targets
 from tinygrad.device import Buffer
-from tinygrad.renderer.metal_nax import nax_dot
+from tinygrad.renderer.metal_nax import nax_dot, nax_sdpa
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
 
@@ -192,6 +192,17 @@ class Tensor(Mixin):
     # f16/bf16 matmuls on Apple10+ go to the neural accelerators, everything else is the generic multiply-reduce
     if isinstance(w, Tensor) and (ret:=nax_dot(self, w, dtype)) is not None: return ret
     return super().dot(w, dtype)
+
+  def scaled_dot_product_attention(self, key:Tensor, value:Tensor, attn_mask:Tensor|None=None, dropout_p:float=0.0,
+                                   is_causal:bool=False, enable_gqa:bool=False) -> Tensor:
+    # on Apple10+ unmasked f16/bf16 attention is one fused kernel, the unfused definition stays the reference and the backward
+    if enable_gqa:
+      key = key.repeat_interleave(int(self.shape[-3] // key.shape[-3]), dim=-3)
+      value = value.repeat_interleave(int(self.shape[-3] // value.shape[-3]), dim=-3)
+    def reference(q:Tensor, k:Tensor, v:Tensor) -> Tensor:
+      return super(Tensor, q).scaled_dot_product_attention(k, v, attn_mask, dropout_p, is_causal)
+    if (ret:=nax_sdpa(self, key, value, attn_mask, dropout_p if TRAINING else 0.0, is_causal, reference)) is not None: return ret
+    return reference(self, key, value)
 
   @rewrite_group(lambda *tensors,ret,**_: f"Export {len(tensors)} -> {len(ret[1])} externs")
   def export(self, *lst:Tensor) -> tuple[UOp, tuple[UOp, ...]]:
