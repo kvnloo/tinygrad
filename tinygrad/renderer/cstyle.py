@@ -405,6 +405,9 @@ class MetalRenderer(CStyleLanguage):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
     prefix = ["#include <metal_stdlib>","using namespace metal;"]
+    # the MPP header is large, so only kernels that call into it (tensor_ops matmul2d) pay its compile time
+    if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and "mpp::" in str(u.src[0].arg.code) for u in uops):
+      prefix.insert(1, "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>")
     for name, _, dtype_in, dtype_out, _ in wmma_args(uops):
       dstr_out, dstr_in = self._render_dtype(dtype_out, 2, AddrSpace.REG), self._render_dtype(dtype_in, 2, AddrSpace.REG)
       prefix.append(

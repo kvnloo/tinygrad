@@ -14,6 +14,7 @@ from tinygrad.codegen import create_linear, contiguous_mops_to_view
 from tinygrad.engine.realize import run_linear, capturing, link_linear
 from tinygrad.codegen.compile import compile_linear, get_targets
 from tinygrad.device import Buffer
+from tinygrad.renderer.metal_nax import nax_dot
 
 # **** export: storage becomes EXTERN(slot), bound Variables lose their value and ALLOCs get canonical slots. ctx.externs is what it's linked to
 
@@ -186,6 +187,11 @@ class Tensor(Mixin):
     This API is alpha and may change.
     """
     return [Tensor(u) for u in UOp.custom_kernel(*[t.uop for t in (self,)+lst], fxn=fxn, grad_fxn=grad_fxn)]
+
+  def dot(self, w:Tensor, dtype:DTypeLike|None=None) -> Tensor:
+    # f16/bf16 matmuls on Apple10+ go to the neural accelerators, everything else is the generic multiply-reduce
+    if isinstance(w, Tensor) and (ret:=nax_dot(self, w, dtype)) is not None: return ret
+    return super().dot(w, dtype)
 
   @rewrite_group(lambda *tensors,ret,**_: f"Export {len(tensors)} -> {len(ret[1])} externs")
   def export(self, *lst:Tensor) -> tuple[UOp, tuple[UOp, ...]]:
