@@ -109,9 +109,7 @@ class TestNAXSDPA(unittest.TestCase):
     q, k, v = (Tensor.randn(1, 2, 48, 64, dtype=dtypes.half).realize() for _ in range(3))
     mask = Tensor.randn(1, 1, 48, 48, dtype=dtypes.half).realize()
     self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(q.scaled_dot_product_attention(k, v, attn_mask=mask))))
-    # fewer than 16 queries, float inputs and a training dropout stay on the generic path
-    qs = Tensor.randn(1, 2, 8, 64, dtype=dtypes.half).realize()
-    self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(qs.scaled_dot_product_attention(k, v))))
+    # float inputs and a training dropout stay on the generic path
     qf, kf, vf = (Tensor.randn(1, 2, 48, 64).realize() for _ in range(3))
     self.assertFalse(any(n.startswith("nax_attn") for n in _nax_kernels(qf.scaled_dot_product_attention(kf, vf))))
     with Context(TRAINING=1):
@@ -143,6 +141,73 @@ class TestNAXSDPA(unittest.TestCase):
     for _ in range(4):
       q.assign(Tensor.randn(1, 2, 100, 64, dtype=dtypes.half)).realize()
       np.testing.assert_allclose(_np(f(q, k, v)), self._ref(_np(q), _np(k), _np(v), True), atol=4e-3, rtol=0)
+
+@unittest.skipUnless(nax_supported(Device.DEFAULT), "needs Apple10+ neural accelerators")
+class TestNAXDecode(unittest.TestCase):
+  """native grouped query attention and the split-KV flash decoding kernels (fewer than 16 query rows)"""
+  def _qkv(self, B, H, HK, LQ, LK, D, DV, dt):
+    return tuple(Tensor.randn(B, h, L, d, dtype=dt).realize() for h, L, d in ((H, LQ, D), (HK, LK, D), (HK, LK, DV)))
+
+  def _check(self, B, H, HK, LQ, LK, D, DV, dt, causal):
+    q, k, v = self._qkv(B, H, HK, LQ, LK, D, DV, dt)
+    out = q.scaled_dot_product_attention(k, v, is_causal=causal, enable_gqa=H != HK)
+    self.assertEqual((out.dtype, out.shape), (dt, (B, H, LQ, DV)))
+    kn, vn = (np.repeat(_np(t), H // HK, axis=1) for t in (k, v))
+    np.testing.assert_allclose(_np(out), TestNAXSDPA._ref(_np(q), kn, vn, causal), atol=3e-2 if dt == dtypes.bfloat16 else 4e-3, rtol=0)
+
+  def test_uses_decode_kernel(self):
+    q, k, v = self._qkv(1, 8, 2, 1, 300, 64, 64, dtypes.half)
+    self.assertTrue(any(n.startswith("nax_decode") for n in _nax_kernels(q.scaled_dot_product_attention(k, v, enable_gqa=True))))
+    with Context(NAX=0): self.assertFalse(_nax_kernels(q.scaled_dot_product_attention(k, v, enable_gqa=True)))
+
+  def test_shapes(self):
+    for dt in (dtypes.half, dtypes.bfloat16):
+      for causal in (False, True):
+        for (B, H, HK, LQ, LK, D, DV) in ((1, 8, 2, 1, 1, 64, 64), (1, 8, 2, 4, 17, 64, 64), (2, 32, 8, 1, 129, 128, 128),
+                                          (1, 32, 4, 7, 2048, 128, 128), (1, 4, 4, 15, 100, 64, 64), (1, 8, 1, 2, 4100, 128, 128),
+                                          (1, 6, 2, 3, 333, 80, 80), (1, 4, 2, 1, 70, 64, 96), (1, 2, 2, 5, 40, 33, 33)):
+          with self.subTest(dt=dt, causal=causal, shape=(B, H, HK, LQ, LK, D, DV)): self._check(B, H, HK, LQ, LK, D, DV, dt, causal)
+
+  def test_native_gqa_prefill(self):
+    for dt in (dtypes.half, dtypes.bfloat16):
+      for causal in (False, True):
+        with self.subTest(dt=dt, causal=causal): self._check(2, 8, 2, 64, 64, 64, 64, dt, causal)
+    q, k, v = self._qkv(1, 8, 2, 64, 64, 64, 64, dtypes.half)
+    names = _nax_kernels(q.scaled_dot_product_attention(k, v, enable_gqa=True))
+    self.assertTrue(any(n.startswith("nax_attn") and "_gqa_" in n for n in names), names)
+
+  def test_split_path(self):
+    # few heads and many keys take the two stage split-KV kernels
+    q, k, v = self._qkv(1, 4, 4, 1, 4096, 128, 128, dtypes.half)
+    names = _nax_kernels(q.scaled_dot_product_attention(k, v))
+    self.assertTrue(any("decode_split" in n for n in names) and any("decode_combine" in n for n in names), names)
+
+  def test_invalid_gqa_falls_back(self):
+    q, k, v = self._qkv(1, 6, 4, 1, 32, 64, 64, dtypes.half)
+    with self.assertRaises(Exception): q.scaled_dot_product_attention(k, v, enable_gqa=True).realize()
+
+  def test_grad(self):
+    for LQ, LK in ((1, 64), (4, 4096)):
+      for causal in (False, True):
+        with self.subTest(LQ=LQ, LK=LK, causal=causal):
+          q0, k0, v0 = self._qkv(1, 8, 2, LQ, LK, 64, 64, dtypes.half)
+          grads = []
+          for nax in (1, 0):
+            with Context(NAX=nax):
+              q, k, v = (Tensor(t.numpy(), dtype=dtypes.half).realize() for t in (q0, k0, v0))
+              q.scaled_dot_product_attention(k, v, is_causal=causal, enable_gqa=True).float().square().sum().backward()
+              grads.append([_np(t.grad) for t in (q, k, v)])
+          for a, b in zip(*grads):
+            np.testing.assert_allclose(a / max(np.abs(b).max(), 1e-6), b / max(np.abs(b).max(), 1e-6), atol=2e-2, rtol=0)
+
+  def test_jit(self):
+    q, k, v = self._qkv(1, 8, 2, 1, 1500, 64, 64, dtypes.half)
+    @TinyJit
+    def f(q, k, v): return q.scaled_dot_product_attention(k, v, is_causal=True, enable_gqa=True).realize()
+    for _ in range(4):
+      q.assign(Tensor.randn(1, 8, 1, 64, dtype=dtypes.half)).realize()
+      kn, vn = (np.repeat(_np(t), 4, axis=1) for t in (k, v))
+      np.testing.assert_allclose(_np(f(q, k, v)), TestNAXSDPA._ref(_np(q), kn, vn, True), atol=4e-3, rtol=0)
 
 if __name__ == "__main__":
   unittest.main()

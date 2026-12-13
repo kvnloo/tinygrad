@@ -195,13 +195,11 @@ class Tensor(Mixin):
 
   def scaled_dot_product_attention(self, key:Tensor, value:Tensor, attn_mask:Tensor|None=None, dropout_p:float=0.0,
                                    is_causal:bool=False, enable_gqa:bool=False) -> Tensor:
-    # on Apple10+ unmasked f16/bf16 attention is one fused kernel, the unfused definition stays the reference and the backward
-    if enable_gqa:
-      key = key.repeat_interleave(int(self.shape[-3] // key.shape[-3]), dim=-3)
-      value = value.repeat_interleave(int(self.shape[-3] // value.shape[-3]), dim=-3)
+    # on Apple10+ unmasked f16/bf16 attention is one fused kernel (a grouped key/value head is read in place), the unfused
+    # definition stays the reference and the backward
     def reference(q:Tensor, k:Tensor, v:Tensor) -> Tensor:
-      return super(Tensor, q).scaled_dot_product_attention(k, v, attn_mask, dropout_p, is_causal)
-    if (ret:=nax_sdpa(self, key, value, attn_mask, dropout_p if TRAINING else 0.0, is_causal, reference)) is not None: return ret
+      return super(Tensor, q).scaled_dot_product_attention(k, v, attn_mask, dropout_p, is_causal, enable_gqa)
+    if (ret:=nax_sdpa(self, key, value, attn_mask, dropout_p if TRAINING else 0.0, is_causal, reference, enable_gqa)) is not None: return ret
     return reference(self, key, value)
 
   @rewrite_group(lambda *tensors,ret,**_: f"Export {len(tensors)} -> {len(ret[1])} externs")

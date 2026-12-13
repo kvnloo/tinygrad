@@ -218,7 +218,11 @@ def _attn_msl(tin:str, LQ:int, LK:int, D:int, DV:int, BQ:int, BK:int, SG:int, ca
 
 ATTN_BQ, ATTN_BK, ATTN_SG = 16, 32, 2
 
-def _attn_kernel(tin:DType, bh:int, LQ:int, LK:int, D:int, DV:int, causal:bool):
+def _kv_batch(b:UOp, hq:int, hkv:int) -> UOp:
+  # grouped query attention: query head h of a batch reads key/value head h // (hq // hkv), no copy of K or V
+  return b if hq == hkv else (b // hq) * hkv + (b % hq) // (hq // hkv)
+
+def _attn_kernel(tin:DType, bh:int, LQ:int, LK:int, D:int, DV:int, causal:bool, hq:int=1, hkv:int=1):
   BQ, BK, SG = ATTN_BQ, ATTN_BK, ATTN_SG
   def fxn(O:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
     code = _attn_msl(NAX_IN[tin], LQ, LK, D, DV, BQ, BK, SG, causal, math.log2(math.e) / math.sqrt(D))
@@ -226,27 +230,261 @@ def _attn_kernel(tin:DType, bh:int, LQ:int, LK:int, D:int, DV:int, causal:bool):
     gq = UOp.range(math.ceil(LQ/(BQ*SG)), 1, AxisType.GLOBAL)
     lid = UOp.range(32*SG, 2, AxisType.LOCAL)
     o, q, k, v = O.flatten(), Q.flatten(), K.flatten(), V.flatten()
-    call = UOp.native(code, fmt=True).call(o.index(b*(LQ*DV)), q.index(b*(LQ*D)), k.index(b*(LK*D)), v.index(b*(LK*DV)), gq, lid)
-    name = f"nax_attn{'_causal'*causal}_{LQ}_{LK}_{D}_{DV}"
+    kvb = _kv_batch(b, hq, hkv)
+    call = UOp.native(code, fmt=True).call(o.index(b*(LQ*DV)), q.index(b*(LQ*D)), k.index(kvb*(LK*D)), v.index(kvb*(LK*DV)), gq, lid)
+    name = f"nax_attn{'_causal'*causal}{'_gqa'*(hq != hkv)}_{LQ}_{LK}_{D}_{DV}"
     return o.after(call.end(b, gq, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
   return fxn
 
-def nax_sdpa(q:Tensor, k:Tensor, v:Tensor, attn_mask, dropout_p:float, is_causal:bool, reference) -> Tensor|None:
+# ***** split-KV flash decoding *****
+# a handful of query rows (decode, speculative verify) cannot fill a 16 row matmul2d tile, and attention there is a bandwidth bound
+# read of K and V. one threadgroup owns RB query rows that share a key/value head (the REP query heads of a GQA group, so K and V are
+# loaded once for all of them) and one chunk of the keys. inside it every simdgroup is split into key slots of LPK lanes, a lane
+# loading VK contiguous elements of a key row (up to 16 bytes), reducing the dot product with simd shuffles and keeping a running
+# (max, sum, V accumulator) in float. the slots merge through threadgroup memory. with more than one chunk the partial
+# (unnormalized accumulator, max, sum) go to a float buffer and a second tiny kernel combines the chunks.
+DEC_SG, DEC_UNR, DEC_RB, DEC_TARGET_TGS, DEC_MIN_ITERS, DEC_TG_FLOATS = 4, 4, 4, 256, 4, 6144
+_DEC_RAW = {8: "uint4", 4: "uint2", 2: "uint", 1: "ushort"}
+_DEC_CVT = {"half": "float(as_type<half>(u))", "bfloat": "as_type<float>(uint(u) << 16)"}
+
+def _tmpl(code:str, consts:dict, toks:tuple[str, ...]) -> str:
+  for k, v in consts.items(): code = code.replace(f"${k}$", str(v))
+  code = code.replace("{", "{{").replace("}", "}}")
+  for i, t in enumerate(toks): code = code.replace(t, "{"+str(i)+"}")
+  return code
+
+def _vec(d:int) -> int: return 8 if d % 8 == 0 else 4 if d % 4 == 0 else 2 if d % 2 == 0 else 1
+
+def _dec_plan(B:int, hq:int, hkv:int, LQ:int, LK:int, D:int, DV:int) -> dict:
+  rep = hq // hkv
+  R = rep * LQ
+  VK, VV = _vec(D), _vec(DV)
+  nvk = D // VK
+  lpk = min(32, 1 << (nvk - 1).bit_length())
+  G = DEC_SG * (32 // lpk)
+  RB = min(R, DEC_RB)
+  while RB > 1 and G * RB * (DV + 2) > DEC_TG_FLOATS: RB //= 2
+  nrb = math.ceil(R / RB)
+  step = G * DEC_UNR
+  ntg0 = B * hkv * nrb
+  nsplit = max(1, min(math.ceil(LK / (step * DEC_MIN_ITERS)), math.ceil(DEC_TARGET_TGS / ntg0)))
+  chunk = math.ceil(math.ceil(LK / nsplit) / step) * step
+  return dict(VK=VK, VV=VV, LPK=lpk, G=G, RB=RB, nrb=nrb, NSPLIT=math.ceil(LK / chunk), CHUNK=chunk, ROWS=B * hq * LQ, REP=rep)
+
+_DEC_MAIN = r"""{
+  constexpr int LQ = $LQ$, LK = $LK$, D = $D$, DV = $DV$, HQ = $HQ$, HKV = $HKV$, REP = HQ / HKV, RB = $RB$;
+  constexpr int NSPLIT = $NSPLIT$, CHUNK = $CHUNK$, ROWS = $ROWS$;
+  constexpr int SG = $SG$, LPK = $LPK$, KPS = 32 / LPK, G = SG * KPS, UNR = $UNR$;
+  constexpr int VK = $VK$, VV = $VV$, NVK = D / VK, NVV = DV / VV;
+  constexpr int CK = (NVK + LPK - 1) / LPK, CV = (NVV + LPK - 1) / LPK;
+  constexpr bool CAUSAL = $CAUSAL$;
+  constexpr float SCALE = $SCALE$f;
+  typedef $RAWK$ rawk_t;
+  typedef $RAWV$ rawv_t;
+  auto cvt = [](ushort u) -> float { return $CVT$; };
+  threadgroup float tg_m[G * RB], tg_l[G * RB];
+  threadgroup float tg_acc[G * RB * DV];
+  const int lid = @L@;
+  const int sg = lid / 32, lane = lid % 32, ll = lane % LPK, grp = sg * KPS + lane / LPK;
+  const int bkv = @GB@, r0 = (@GR@) * RB, sp = @GS@;
+  const int batch = bkv / HKV, kvh = bkv % HKV;
+  const int kbeg = sp * CHUNK, kend = min(LK, kbeg + CHUNK);
+  device const ushort *Qp = (device const ushort *)(@Q@);
+  device const ushort *Kp = (device const ushort *)(@K@) + (long)bkv * LK * D;
+  device const ushort *Vp = (device const ushort *)(@V@) + (long)bkv * LK * DV;
+  float q[RB][CK * VK], acc[RB][CV * VV], m[RB], l[RB];
+  int rend[RB];
+  #pragma unroll
+  for (int i = 0; i < RB; i++) {
+    const int r = r0 + i;
+    const bool ok = r < REP * LQ;
+    const int lq = ok ? r % LQ : 0;
+    const long qr = ok ? (long)((batch * HQ + kvh * REP + r / LQ) * LQ + lq) : 0;
+    rend[i] = !ok ? 0 : (CAUSAL ? min(LK, lq + 1) : LK);
+    m[i] = -INFINITY;
+    l[i] = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < CK; c++) {
+      #pragma unroll
+      for (int e = 0; e < VK; e++) {
+        const int d = (c * LPK + ll) * VK + e;
+        q[i][c * VK + e] = (ok && d < D) ? cvt(Qp[qr * D + d]) * SCALE : 0.0f;
+      }
+    }
+    #pragma unroll
+    for (int c = 0; c < CV * VV; c++) acc[i][c] = 0.0f;
+  }
+  for (int base = kbeg; base < kend; base += G * UNR) {
+    rawk_t kr[UNR][CK];
+    rawv_t vr[UNR][CV];
+    int jv[UNR];
+    #pragma unroll
+    for (int u = 0; u < UNR; u++) {
+      jv[u] = base + u * G + grp;
+      const int jj = min(jv[u], kend - 1);
+      #pragma unroll
+      for (int c = 0; c < CK; c++) { const int vi = c * LPK + ll; kr[u][c] = vi < NVK ? *(device const rawk_t *)(Kp + (long)jj * D + vi * VK) : rawk_t(0); }
+      #pragma unroll
+      for (int c = 0; c < CV; c++) { const int vi = c * LPK + ll; vr[u][c] = vi < NVV ? *(device const rawv_t *)(Vp + (long)jj * DV + vi * VV) : rawv_t(0); }
+    }
+    float s[UNR][RB];
+    #pragma unroll
+    for (int u = 0; u < UNR; u++) {
+      #pragma unroll
+      for (int i = 0; i < RB; i++) {
+        float a = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < CK; c++) {
+          thread const ushort *kp = (thread const ushort *)&kr[u][c];
+          #pragma unroll
+          for (int e = 0; e < VK; e++) a += q[i][c * VK + e] * cvt(kp[e]);
+        }
+        #pragma unroll
+        for (int o = LPK / 2; o > 0; o /= 2) a += simd_shuffle_xor(a, (ushort)o);
+        s[u][i] = (jv[u] < rend[i] && jv[u] < kend) ? a : -INFINITY;
+      }
+    }
+    #pragma unroll
+    for (int i = 0; i < RB; i++) {
+      float mx = s[0][i];
+      #pragma unroll
+      for (int u = 1; u < UNR; u++) mx = max(mx, s[u][i]);
+      const float mn = max(m[i], mx);
+      const float alpha = (m[i] == -INFINITY) ? 0.0f : exp2(m[i] - mn);
+      float p[UNR], ps = 0.0f;
+      #pragma unroll
+      for (int u = 0; u < UNR; u++) { p[u] = (s[u][i] == -INFINITY) ? 0.0f : exp2(s[u][i] - mn); ps += p[u]; }
+      l[i] = l[i] * alpha + ps;
+      m[i] = mn;
+      #pragma unroll
+      for (int c = 0; c < CV; c++) {
+        #pragma unroll
+        for (int e = 0; e < VV; e++) {
+          float a = acc[i][c * VV + e] * alpha;
+          #pragma unroll
+          for (int u = 0; u < UNR; u++) a += p[u] * cvt(((thread const ushort *)&vr[u][c])[e]);
+          acc[i][c * VV + e] = a;
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < RB; i++) {
+    if (ll == 0) { tg_m[grp * RB + i] = m[i]; tg_l[grp * RB + i] = l[i]; }
+    #pragma unroll
+    for (int c = 0; c < CV; c++) {
+      const int vi = c * LPK + ll;
+      if (vi < NVV) {
+        #pragma unroll
+        for (int e = 0; e < VV; e++) tg_acc[(grp * RB + i) * DV + vi * VV + e] = acc[i][c * VV + e];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int idx = lid; idx < RB * DV; idx += 32 * SG) {
+    const int i = idx / DV, d = idx % DV, r = r0 + i;
+    if (r >= REP * LQ) continue;
+    const int lq = r % LQ;
+    const long qr = (long)((batch * HQ + kvh * REP + r / LQ) * LQ + lq);
+    float M = -INFINITY;
+    for (int g = 0; g < G; g++) M = max(M, tg_m[g * RB + i]);
+    float num = 0.0f, den = 0.0f;
+    for (int g = 0; g < G; g++) {
+      const float mg = tg_m[g * RB + i];
+      const float w = (mg == -INFINITY) ? 0.0f : exp2(mg - M);
+      num += w * tg_acc[(g * RB + i) * DV + d];
+      den += w * tg_l[g * RB + i];
+    }
+    $STORE$
+  }
+}"""
+_DEC_STORE1 = "((device $T$ *)(@O@))[qr * DV + d] = ($T$)(den > 0.0f ? num / den : 0.0f);"
+_DEC_STOREN = """device float *Pp = (device float *)(@O@) + ((long)sp * ROWS + qr) * (DV + 2);
+    Pp[d] = num;
+    if (d == 0) { Pp[DV] = M; Pp[DV + 1] = den; }"""
+_DEC_COMBINE = r"""{
+  constexpr int DV = $DV$, NSPLIT = $NSPLIT$, ROWS = $ROWS$;
+  device const float *Pp = (device const float *)(@P@);
+  const int lid = @L@;
+  const long row = @GR@;
+  for (int d = lid; d < DV; d += 128) {
+    float M = -INFINITY;
+    for (int s = 0; s < NSPLIT; s++) M = max(M, Pp[(s * ROWS + row) * (DV + 2) + DV]);
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < NSPLIT; s++) {
+      device const float *pp = Pp + (s * ROWS + row) * (DV + 2);
+      const float w = (pp[DV] == -INFINITY) ? 0.0f : exp2(pp[DV] - M);
+      num += w * pp[d];
+      den += w * pp[DV + 1];
+    }
+    ((device $T$ *)(@O@))[row * DV + d] = ($T$)(den > 0.0f ? num / den : 0.0f);
+  }
+}"""
+
+def _dec_kernel(tin:DType, B:int, hq:int, hkv:int, LQ:int, LK:int, D:int, DV:int, causal:bool, plan:dict):
+  T = NAX_IN[tin]
+  split = plan["NSPLIT"] > 1
+  consts = dict(LQ=LQ, LK=LK, D=D, DV=DV, HQ=hq, HKV=hkv, RB=plan["RB"], NSPLIT=plan["NSPLIT"], CHUNK=plan["CHUNK"], ROWS=plan["ROWS"],
+                SG=DEC_SG, LPK=plan["LPK"], UNR=DEC_UNR, VK=plan["VK"], VV=plan["VV"], CAUSAL=str(causal).lower(),
+                SCALE=repr(math.log2(math.e) / math.sqrt(D)), RAWK=_DEC_RAW[plan["VK"]], RAWV=_DEC_RAW[plan["VV"]], CVT=_DEC_CVT[T], T=T)
+  body = _DEC_MAIN.replace("$STORE$", _DEC_STOREN if split else _DEC_STORE1)
+  code = _tmpl(body, consts, ("@O@", "@Q@", "@K@", "@V@", "@GB@", "@GR@", "@GS@", "@L@"))
+  def fxn(O:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
+    b = UOp.range(B*hkv, 0, AxisType.GLOBAL)
+    rb = UOp.range(plan["nrb"], 1, AxisType.GLOBAL)
+    sp = UOp.range(plan["NSPLIT"], 2, AxisType.GLOBAL)
+    lid = UOp.range(32*DEC_SG, 3, AxisType.LOCAL)
+    o, q, k, v = O.flatten(), Q.flatten(), K.flatten(), V.flatten()
+    call = UOp.native(code, fmt=True).call(o.index(0), q.index(0), k.index(0), v.index(0), b, rb, sp, lid)
+    name = f"nax_decode{'_causal'*causal}{'_split'*split}_{hq}_{hkv}_{LQ}_{LK}_{D}_{DV}"
+    return o.after(call.end(b, rb, sp, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
+  return fxn
+
+def _dec_combine_kernel(tin:DType, DV:int, plan:dict):
+  T = NAX_IN[tin]
+  code = _tmpl(_DEC_COMBINE, dict(DV=DV, NSPLIT=plan["NSPLIT"], ROWS=plan["ROWS"], T=T), ("@O@", "@P@", "@GR@", "@L@"))
+  def fxn(O:UOp, P:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
+    # q, k and v are not read, they only tie the custom gradient to the combine that produces the attention output
+    row = UOp.range(plan["ROWS"], 0, AxisType.GLOBAL)
+    lid = UOp.range(128, 1, AxisType.LOCAL)
+    o, p = O.flatten(), P.flatten()
+    call = UOp.native(code, fmt=True).call(o.index(0), p.index(0), row, lid)
+    return o.after(call.end(row, lid)).sink(arg=KernelInfo(name=f"nax_decode_combine_{plan['NSPLIT']}_{plan['ROWS']}_{DV}", opts_to_apply=()))
+  return fxn
+
+def nax_sdpa(q:Tensor, k:Tensor, v:Tensor, attn_mask, dropout_p:float, is_causal:bool, reference, enable_gqa:bool=False) -> Tensor|None:
   """fused attention on the neural accelerators, or None when this call does not qualify. reference(q, k, v) is the
-  unfused definition, its gradient is the backward"""
+  unfused definition, its gradient is the backward. with enable_gqa k and v have fewer heads (dim -3) than q and are read in place"""
   if attn_mask is not None or dropout_p != 0.0 or q.ndim < 2 or not (q.dtype == k.dtype == v.dtype) or q.dtype not in NAX_IN: return None
   if not (q.device == k.device == v.device) or not all(all_int(t.shape) for t in (q, k, v)) or not nax_supported(q.device): return None
-  if q.ndim != k.ndim or k.ndim != v.ndim or not (q.shape[:-2] == k.shape[:-2] == v.shape[:-2]): return None
+  if q.ndim != k.ndim or k.ndim != v.ndim: return None
+  hq = hkv = 1
+  if enable_gqa:
+    if q.ndim < 3 or v.shape[-3] != k.shape[-3] or not (q.shape[:-3] == k.shape[:-3] == v.shape[:-3]): return None
+    hq, hkv = q.shape[-3], k.shape[-3]
+    if hkv < 1 or hq % hkv: return None
+  elif not (q.shape[:-2] == k.shape[:-2] == v.shape[:-2]): return None
   (LQ, D), (LK, DK), (LV, DV) = q.shape[-2:], k.shape[-2:], v.shape[-2:]
-  # the output accumulator is BQ x DV floats per simdgroup, and BQ query rows is the smallest tile
-  if D != DK or LK != LV or LK < 1 or LQ < ATTN_BQ or D > 256 or DV > 256: return None
+  if D != DK or LK != LV or LK < 1 or LQ < 1 or D > 256 or DV > 256: return None
   from tinygrad.tensor import Tensor
-  bh = prod(q.shape[:-2])
-  qc, kc, vc = q.reshape(bh, LQ, D).contiguous(), k.reshape(bh, LK, D).contiguous(), v.reshape(bh, LK, DV).contiguous()
+  bq = prod(q.shape[:-2])
+  bkv = bq // hq * hkv
+  qc, kc, vc = q.reshape(bq, LQ, D).contiguous(), k.reshape(bkv, LK, D).contiguous(), v.reshape(bkv, LK, DV).contiguous()
   def grad_fxn(grad:UOp, call:UOp):
-    tq, tk, tv = (Tensor(u) for u in call.src[2:5])
-    out = reference(tq, tk, tv)
-    return (None, *(g.uop for g in out.gradient(tq, tk, tv, gradient=Tensor(grad).reshape(out.shape))))
-  out = Tensor.invalids(bh, LQ, DV, dtype=q.dtype, device=q.device)
-  out = out.custom_kernel(qc, kc, vc, fxn=_attn_kernel(q.dtype, bh, LQ, LK, D, DV, is_causal), grad_fxn=grad_fxn)[0]
+    tq, tk, tv = (Tensor(u) for u in call.src[-3:])
+    out = reference(tq.reshape(q.shape), tk.reshape(k.shape), tv.reshape(v.shape))
+    return (*(None for _ in call.src[1:-3]), *(g.uop for g in out.gradient(tq, tk, tv, gradient=Tensor(grad).reshape(out.shape))))
+  if LQ >= ATTN_BQ:
+    out = Tensor.invalids(bq, LQ, DV, dtype=q.dtype, device=q.device)
+    out = out.custom_kernel(qc, kc, vc, fxn=_attn_kernel(q.dtype, bq, LQ, LK, D, DV, is_causal, hq, hkv), grad_fxn=grad_fxn)[0]
+  else:
+    plan = _dec_plan(bq // hq, hq, hkv, LQ, LK, D, DV)
+    if plan["NSPLIT"] == 1:
+      out = Tensor.invalids(bq, LQ, DV, dtype=q.dtype, device=q.device)
+      out = out.custom_kernel(qc, kc, vc, fxn=_dec_kernel(q.dtype, bq // hq, hq, hkv, LQ, LK, D, DV, is_causal, plan), grad_fxn=grad_fxn)[0]
+    else:
+      part = Tensor.invalids(plan["NSPLIT"], plan["ROWS"], DV + 2, dtype=dtypes.float, device=q.device)
+      part = part.custom_kernel(qc, kc, vc, fxn=_dec_kernel(q.dtype, bq // hq, hq, hkv, LQ, LK, D, DV, is_causal, plan))[0]
+      out = Tensor.invalids(bq, LQ, DV, dtype=q.dtype, device=q.device)
+      out = out.custom_kernel(part, qc, kc, vc, fxn=_dec_combine_kernel(q.dtype, DV, plan), grad_fxn=grad_fxn)[0]
   return out.reshape(*q.shape[:-1], DV)
