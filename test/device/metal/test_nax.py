@@ -73,6 +73,27 @@ class TestNAXMatmul(unittest.TestCase):
       a.assign(Tensor.randn(129, 257, dtype=dtypes.half)).realize()
       self._close(f(a, b), _np(a) @ _np(b), dtypes.half)
 
+  def test_int8(self):
+    # int8 x int8 -> int32 is exact, the int32 accumulator cannot overflow here
+    rng = np.random.default_rng(0)
+    for (M, N, K) in ((37, 150, 200), (130, 96, 512), (3, 5, 7), (16, 64, 16), (257, 129, 1031)):
+      with self.subTest(shape=(M, N, K)):
+        a, b = rng.integers(-128, 128, (M, K)).astype(np.int8), rng.integers(-128, 128, (K, N)).astype(np.int8)
+        ta, tb = Tensor(a).realize(), Tensor(b).realize()
+        out = ta.matmul(tb, dtype=dtypes.int32)
+        self.assertEqual(out.dtype, dtypes.int32)
+        self.assertTrue(_nax_kernels(ta.matmul(tb, dtype=dtypes.int32)))  # scheduling consumes its tensor, so use a fresh one
+        np.testing.assert_array_equal(out.numpy(), a.astype(np.int64) @ b.astype(np.int64))
+    # batched and transposed operands
+    a, b = rng.integers(-128, 128, (2, 40, 64)).astype(np.int8), rng.integers(-128, 128, (2, 48, 64)).astype(np.int8)
+    np.testing.assert_array_equal(Tensor(a).matmul(Tensor(b).transpose(-1, -2), dtype=dtypes.int32).numpy(),
+                                  a.astype(np.int64) @ np.swapaxes(b, -1, -2).astype(np.int64))
+    # an int8 result type (which would wrap) and the NAX=0 path are the generic one
+    self.assertFalse(_nax_kernels(Tensor(a[0]).matmul(Tensor(b[0]).T)))
+    with Context(NAX=0):
+      self.assertFalse(_nax_kernels(Tensor(a[0]).matmul(Tensor(b[0]).T, dtype=dtypes.int32)))
+      np.testing.assert_array_equal(Tensor(a[0]).matmul(Tensor(b[0]).T, dtype=dtypes.int32).numpy(), a[0].astype(np.int64) @ b[0].astype(np.int64).T)
+
 @unittest.skipUnless(nax_supported(Device.DEFAULT), "needs Apple10+ neural accelerators")
 class TestNAXSDPA(unittest.TestCase):
   @staticmethod

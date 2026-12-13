@@ -11,6 +11,9 @@ if TYPE_CHECKING: from tinygrad.tensor import Tensor
 
 NAX_IN = {dtypes.half: "half", dtypes.bfloat16: "bfloat"}
 NAX_OUT = {**NAX_IN, dtypes.float: "float"}
+# matmul2d element types. int8 x int8 accumulates and returns int32, everything else accumulates in float
+MM_IN = {**NAX_IN, dtypes.int8: "int8_t"}
+MM_OUT = {**NAX_OUT, dtypes.int32: "int"}
 
 def nax_supported(device) -> bool: return bool(NAX) and isinstance(device, str) and device.startswith("METAL") and _nax_arch(device)
 
@@ -33,7 +36,8 @@ def _msl(tin:str, tout:str, M:int, N:int, K:int, TM:int, TN:int, SG:int, ta:bool
   # A is (M, K), or stored (K, M) when ta. B is (K, N), or stored (N, K) when tb
   a_ext, a_str, a_sl = ("(M, K)", "{1, M}", "A.slice(@GM@*TM, 0)") if ta else ("(K, M)", "{1, K}", "A.slice(0, @GM@*TM)")
   b_ext, b_str, b_sl = ("(K, N)", "{1, K}", "B.slice(0, @GN@*TN)") if tb else ("(N, K)", "{1, N}", "B.slice(@GN@*TN, 0)")
-  # relaxed_precision stays false and the accumulator is float, the result is rounded once on the way out
+  # relaxed_precision stays false and the accumulator is float (int for int8 inputs), the result is rounded once on the way out
+  acc_t = "int" if tin == "int8_t" else "float"
   code = f"""{{
   using namespace mpp::tensor_ops;
   constexpr int M = {M}, N = {N}, K = {K}, TM = {TM}, TN = {TN};
@@ -44,7 +48,7 @@ def _msl(tin:str, tout:str, M:int, N:int, K:int, TM:int, TN:int, SG:int, ta:bool
   matmul2d<desc, execution_simdgroups<{SG}>> op;
   auto mA = {a_sl};
   auto mB = {b_sl};
-  auto acc = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float>();
+  auto acc = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), {acc_t}>();
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0;
   op.run(mA, mB, acc);
@@ -61,7 +65,7 @@ def _msl(tin:str, tout:str, M:int, N:int, K:int, TM:int, TN:int, SG:int, ta:bool
 def _nax_kernel(tin:DType, tout:DType, bs:int, M:int, N:int, K:int, ta:bool, tb:bool):
   TM, TN, SG = nax_tile(M)
   def fxn(C:UOp, A:UOp, B:UOp) -> UOp:
-    code = _msl(NAX_IN[tin], NAX_OUT[tout], M, N, K, TM, TN, SG, ta, tb)
+    code = _msl(MM_IN[tin], MM_OUT[tout], M, N, K, TM, TN, SG, ta, tb)
     b = UOp.range(bs, 0, AxisType.GLOBAL)
     gm = UOp.range(math.ceil(M/TM), 1, AxisType.GLOBAL)
     gn = UOp.range(math.ceil(N/TN), 2, AxisType.GLOBAL)
@@ -89,6 +93,7 @@ def _mm(a:Tensor, b:Tensor, out_dtype:DType, M:int, N:int, K:int, bs:int) -> Ten
   a, b = a.contiguous(), b.contiguous()
   def grad_fxn(grad:UOp, call:UOp):
     ca, cb = Tensor(call.src[2]), Tensor(call.src[3])
+    if not dtypes.is_float(ca.dtype): return (None, None, None)  # integer matmuls are not differentiable
     g = Tensor(grad).reshape(bs, M, N)
     la = ca.reshape(bs, K, M).transpose(-1, -2) if ta else ca.reshape(bs, M, K)
     lb = cb.reshape(bs, N, K).transpose(-1, -2) if tb else cb.reshape(bs, K, N)
@@ -103,9 +108,11 @@ def _mm(a:Tensor, b:Tensor, out_dtype:DType, M:int, N:int, K:int, bs:int) -> Ten
 
 def nax_dot(x:Tensor, w:Tensor, dtype:DTypeLike|None) -> Tensor|None:
   """x @ w on the neural accelerators, or None when this matmul does not qualify"""
-  if x.ndim < 2 or w.ndim < 2 or x.dtype != w.dtype or x.dtype not in NAX_IN or x.device != w.device: return None
+  if x.ndim < 2 or w.ndim < 2 or x.dtype != w.dtype or x.dtype not in MM_IN or x.device != w.device: return None
   out_dtype = x.dtype if dtype is None else to_dtype(dtype)
-  if out_dtype not in NAX_OUT or not all_int(x.shape) or not all_int(w.shape) or not nax_supported(x.device): return None
+  # int8 x int8 is only taken with an explicit int32 result (the default int8 result type would wrap)
+  if x.dtype == dtypes.int8 and out_dtype != dtypes.int32: return None
+  if out_dtype not in MM_OUT or (x.dtype != dtypes.int8 and out_dtype == dtypes.int32) or not all_int(x.shape) or not all_int(w.shape) or not nax_supported(x.device): return None
   (M, K), N = x.shape[-2:], w.shape[-1]
   if w.shape[-2] != K: return None
   # a matrix-vector product is a bandwidth bound reduce, the tile op leaves most of a 16 row tile empty there
