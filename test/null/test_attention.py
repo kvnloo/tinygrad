@@ -1,5 +1,6 @@
 import unittest
 from tinygrad import Tensor, dtypes, TinyJit, UOp
+from tinygrad.helpers import Context
 from tinygrad.llm.gguf import ggml_data_to_tensor
 from tinygrad.llm.model import Linear, apply_rope as apply_rope_new, precompute_freqs_cis
 from test.helpers import assert_jit_cache_len, check_schedule
@@ -17,9 +18,11 @@ class TestAttention(unittest.TestCase):
     q = Tensor.ones(BS, seqlen, dim, dtype=dtypes.half).contiguous().realize()
     k = Tensor.ones(BS, seqlen, dim, dtype=dtypes.half).contiguous().realize()
     v = Tensor.ones(BS, seqlen, dim, dtype=dtypes.half).contiguous().realize()
-    attn = q.scaled_dot_product_attention(k, v)
-    # attention has 4 kernels now
-    check_schedule(attn, 4)
+    # the generic path (the Apple10+ NAX attention kernels fuse this into one, and are covered by test/device/metal/test_nax.py)
+    with Context(NAX=0):
+      attn = q.scaled_dot_product_attention(k, v)
+      # attention has 4 kernels now
+      check_schedule(attn, 4)
 
   def test_apply_rope_jit_prune(self):
     rope_noprune = TinyJit(apply_rope)

@@ -768,6 +768,12 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     tensors = [self, *args]
     if all(t.shape[dim] == self.shape[dim] for t in args): return self.stack(*args, dim=dim).flatten(dim, dim+1)
     dim_cumsum = list(itertools.accumulate([t.shape[dim] for t in tensors], initial=0))
+    # padding places every input in the full output index space, which would re-run an input's reduce once per output element
+    # (a KV-cache append of a matvec result recomputed the whole 4096-long dot for each of the 2M cache elements): realize those first
+    def _has_reduce(t) -> bool:
+      u = getattr(t, "uop", t)
+      return any(x.op is Ops.REDUCE for x in u.toposort(gate=lambda x: x.op is not Ops.BUFFER))
+    tensors = [t.contiguous() if _has_reduce(t) else t for t in tensors]
     padded = [t.pad(tuple((dim_cumsum[i], dim_cumsum[-1]-dim_cumsum[i+1]) if j==dim else None for j in range(t.ndim))) for i,t in enumerate(tensors)]
     return type(self).usum(*padded)
 

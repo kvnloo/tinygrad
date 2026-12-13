@@ -453,6 +453,14 @@ class TestSchedule(unittest.TestCase):
     d = c.pad(((0, 0), (1, 1), (0, 0))) * 2
     check_schedule(d, 1)
 
+  def test_cat_realizes_reduce_input(self):
+    # a reduce fed through the padding of a cat would be re-run for every element of the (much larger) output
+    cache, x, w = Tensor.empty(8, 2047, 128), Tensor.empty(1, 64), Tensor.empty(64, 8*128)
+    out = cache.cat((x @ w).reshape(8, 1, 128), dim=1)
+    check_schedule(out, 2)
+    # an input without a reduce still fuses into the single cat kernel
+    check_schedule(Tensor.empty(8, 2047, 128).cat((Tensor.empty(8, 1, 128) + 1), dim=1), 1)
+
   def test_fuse_arange_pad_replicate_mode(self):
     x = Tensor.empty(3,3,3,3)
     y = x.pad((-1,2,2,-1), mode="replicate")
