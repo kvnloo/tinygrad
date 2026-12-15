@@ -57,5 +57,35 @@ class TestMetalEmbeddingBackward(unittest.TestCase):
         grads.append(emb.weight.grad.numpy())
     np.testing.assert_allclose(grads[0], grads[1], atol=1e-5, rtol=1e-5)
 
+  def test_all_indices_row0(self):
+    # every one of 1024 lookups hits row 0: worst-case atomic contention
+    for wd, atol in ((dtypes.float32, 5e-3), (dtypes.half, 0.5), (dtypes.bfloat16, 2.0)):
+      self._check(64, 96, np.zeros(1024, dtype=np.int32), wdtype=wd, atol=atol, rtol=2e-2 if wd is not dtypes.float32 else 1e-4)
+
+  def test_oob_and_negative_dropped(self):
+    # ids < 0 or >= vocab have an all-zero forward row (one-hot compare) and must get no gradient, same as the default path (not clamped to row 0 / V-1)
+    vocab, dim = 16, 24
+    idx_np = np.array([3, -1, 5, vocab, 3, -7, vocab + 9, 0, vocab - 1], dtype=np.int32)
+    g = Tensor.randn(len(idx_np), dim).realize()
+    grads = []
+    for atomics in (0, 1):
+      with Context(USE_ATOMICS=atomics):
+        emb = nn.Embedding(vocab, dim)
+        emb.weight = Tensor(np.arange(vocab*dim, dtype=np.float32).reshape(vocab, dim) / 100).realize()
+        (emb(Tensor(idx_np)) * g).sum().backward()
+        grads.append(emb.weight.grad.numpy())
+    ok = (idx_np >= 0) & (idx_np < vocab)
+    np.testing.assert_allclose(grads[1], _ref_grad(idx_np[ok], g.numpy()[ok], vocab), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(grads[0], grads[1], atol=1e-5, rtol=1e-5)
+
+  def test_accumulate_two_passes(self):
+    idx = Tensor(np.random.randint(0, 10, size=(64,)).astype(np.int32))
+    g = Tensor.randn(64, 12).realize()
+    with Context(USE_ATOMICS=1):
+      emb = nn.Embedding(10, 12)
+      for _ in range(2): (emb(idx) * g).sum().backward()
+      got = emb.weight.grad.numpy()
+    np.testing.assert_allclose(got, 2 * _ref_grad(idx.numpy(), g.numpy(), 10), atol=1e-4, rtol=1e-4)
+
 if __name__ == "__main__":
   unittest.main()

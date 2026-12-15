@@ -345,8 +345,11 @@ def _embedding_bwd(grad_emb:UOp, call:UOp) -> tuple:
       in_range = (global_token_id >= offset) & (global_token_id < (offset + local_vocab_size)) & j_ok
       grad_val = in_range.where(grad_emb_flat[i, j_idx].load().cast(dtypes.float), 0.0)
     else:
-      local_token_id = idx_flat[i].clip(0, grad_weight.shape[0]-1).cast(dtypes.weakint)
-      grad_val = j_ok.where(grad_emb_flat[i, j_idx].load().cast(dtypes.float), 0.0)
+      token_id = idx_flat[i].cast(dtypes.weakint)
+      local_token_id = token_id.clip(0, grad_weight.shape[0]-1)
+      # negative / >= vocab ids look up an all-zero row in the forward (one-hot compare), so their gradient is dropped (not clamped into row 0 / V-1)
+      in_range = (token_id >= 0) & (token_id < grad_weight.shape[0]) & j_ok
+      grad_val = in_range.where(grad_emb_flat[i, j_idx].load().cast(dtypes.float), 0.0)
     # atomic scatter-add: grad_weight[token_id, j] += grad_emb_flat[i, j]
     if device in ("CPU", "NULL"): atomic_arg = "__atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED);"
     elif device == "AMD": atomic_arg = "__hip_atomic_fetch_add({0}, {1}, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);"
