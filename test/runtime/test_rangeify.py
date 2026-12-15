@@ -47,6 +47,12 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  def test_reduce_collapse_gated_pads(self):
+    # the sum's src has Invalid lanes from the pads, reduce_collapse must not drop the gate that masks them
+    t = Tensor.zeros(2, 31, 9).contiguous().realize().permute(0, 2, 1).pad(((0, 0), (3, 1), (1, 4))).pad(((0, 2), (2, 4), (0, 1)), value=3)
+    t = (t + t.flip(2)).permute(1, 0, 2).pad(((3, 0), (3, 4), (0, 0)), value=3)[17:21, 4:8, 3:22].sum(axis=2)
+    self.assertListEqual(t.tolist(), [[0, 114, 114, 57]] + [[114, 114, 114, 57]]*3)
+
   def test_variable_data_and_shape(self):
     # the same Variable has a data edge through CAST and a structural edge through SHRINK
     v = Variable("shared_v", 1, 10).bind(3)
