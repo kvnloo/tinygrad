@@ -96,7 +96,10 @@ pm_data_invalid = PatternMatcher([
   (UPat(GroupOp.Binary-GroupOp.Comparison, src=[invalid_pat, UPat()]), lambda i: i),
   (invalid_gate.reduce(allow_any_len=True, name="red"), lift_reduce_gate),
   # an Invalid condition poisons the whole where; a gated Invalid condition lifts the gate out
-  (invalid_pat.where(UPat(), UPat()), lambda i: i),
+  # a strong where folded to Invalid (always bool) leaves the other branch's dtype, so a weak fill folds in the wrong dtype
+  (UPat.var("c").where(invalid_pat.where(UPat(), UPat()).named("w"), UPat.var("z")), lambda c,i,w,z: c.where(i, z.ccast(promo_dtype((w, z))))),
+  (UPat.var("c").where(UPat.var("z"), invalid_pat.where(UPat(), UPat()).named("w")), lambda c,i,w,z: c.where(z.ccast(promo_dtype((w, z))), i)),
+  (invalid_pat.where(UPat(), UPat()).named("w"), lambda i,w: i if w.dtype in dtypes.weaks or w.dtype is dtypes.bool else None),
   (invalid_gate.where(UPat.var("a"), UPat.var("b")), lambda cond,x,i,a,b: cond.where(x.where(a,b), i)),
   # normalize where(cond, Invalid, val) -> where(~cond, val, Invalid)
   (UPat.var("cond").where(invalid_pat, UPat.var("val")), lambda cond, i, val: cond.logical_not().where(val, i) if not val.is_invalid else i),
