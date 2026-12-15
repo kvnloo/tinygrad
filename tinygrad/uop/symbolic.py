@@ -417,7 +417,9 @@ def reduce_mul_chain(r:UOp) -> UOp|None:
   inside, outside = [], []
   for m in r.src[0].split_uop(Ops.MUL):
     m_parents = m.backward_slice
-    if m not in r.src[1:] and all(r not in m_parents for r in r.src[1:]) and (r.arg[0] != Ops.MAX or m.vmin >= 0): outside.append(m)
+    # a float inf/nan/0 const can't move out, 0*inf=nan inside the reduce is lost
+    float_ok = not dtypes.is_float(r.dtype) or m.op is not Ops.CONST or (math.isfinite(m.arg) and m.arg != 0)
+    if float_ok and m not in r.src[1:] and all(r not in m_parents for r in r.src[1:]) and (r.arg[0] != Ops.MAX or m.vmin >= 0): outside.append(m)
     else: inside.append(m)
   if len(outside) == 0: return None
   return r.replace(src=(prod(inside) if len(inside) else r.src[0].const_like(1),)+r.src[1:])*prod(outside)

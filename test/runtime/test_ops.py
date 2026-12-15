@@ -617,6 +617,11 @@ class TestOps(TensorTestCase):
     helper_test_op([(5,7)], lambda x: x*-math.inf)
     helper_test_op([(5,7)], lambda x: x*math.nan)
     if not NAN_UNSAFE: helper_test_op(None, lambda x: x*0, vals=[[1.0, math.inf, -math.inf, math.nan]])
+  @unittest.skipIf(NAN_UNSAFE, "nan unsafe")
+  def test_sum_mul_naninf(self):
+    # 0*inf=nan inside the sum, the mul can't move out of the reduce
+    helper_test_op(None, lambda x: (x*math.inf).sum(), vals=[[0.0, 1.0, 2.0]])
+    helper_test_op(None, lambda x: (x/0.0).sum(), vals=[[0.0, 1.0, 2.0]])
   def test_div_naninf(self):
     helper_test_op([(5,7)], lambda x: x/math.inf)
     helper_test_op([(5,7)], lambda x: x/-math.inf)
