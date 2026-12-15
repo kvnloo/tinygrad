@@ -23,6 +23,11 @@ def _nax_arch(device:str) -> bool:
   arch = Device[device].renderer.target.arch
   return arch.startswith("Apple") and arch[5:].isdigit() and int(arch[5:]) >= 10
 
+def _dyn(name:str, v:int) -> UOp:
+  # a runtime int kernel argument bound to v. variables are positional kernel args that never reach the shader source, so one
+  # Metal compile serves every value. the name carries the value because a graph may bind the same dimension to several values
+  return UOp.variable(f"{name}_{v}", 1, 1 << 24).bind(v)
+
 def nax_tile(M:int) -> tuple[int, int, int]:
   # (TM, TN, simdgroups). a 128x64 tile on 4 simdgroups is the fastest large tile, 128x128 spills.
   # small M wastes most of a tall tile, so shrink TM (and the simdgroups that share it) to the next tile that covers M
@@ -38,42 +43,64 @@ def _msl(tin:str, tout:str, M:int, N:int, K:int, TM:int, TN:int, SG:int, ta:bool
   b_ext, b_str, b_sl = ("(K, N)", "{1, K}", "B.slice(0, @GN@*TN)") if tb else ("(N, K)", "{1, N}", "B.slice(@GN@*TN, 0)")
   # relaxed_precision stays false and the accumulator is float (int for int8 inputs), the result is rounded once on the way out
   acc_t = "int" if tin == "int8_t" else "float"
-  code = f"""{{
-  using namespace mpp::tensor_ops;
-  constexpr int M = {M}, N = {N}, K = {K}, TM = {TM}, TN = {TN};
-  tensor<device {tin}, dextents<int,2>, tensor_inline> A(@A@, dextents<int,2>{a_ext}, array<int,2>{a_str});
+  def body(full:bool) -> str:
+    # a tile that lies inside M reads and writes through views with static extents, so it carries no row bounds checks (the same
+    # code a compile-time M would give). only the last, partial tile of rows takes the runtime-extent path
+    if full:
+      a_v = (f"tensor<device {tin}, extents<int,TM,K>, tensor_inline> mA(@A@ + @GM@*TM, extents<int,TM,K>(), array<int,2>{{1, M}});" if ta else
+             f"tensor<device {tin}, extents<int,K,TM>, tensor_inline> mA(@A@ + @GM@*TM*K, extents<int,K,TM>(), array<int,2>{{1, K}});")
+      c_v = f"tensor<device {tout}, extents<int,N,TM>, tensor_inline> mC(@C@ + @GM@*TM*N, extents<int,N,TM>(), array<int,2>{{1, N}});"
+      a_set, c_sl = "", "mC.slice(@GN@*TN, 0)"
+      a_use = "mA"
+    else:
+      a_v = (f"tensor<device {tin}, dextents<int,2>, tensor_inline> A(@A@, dextents<int,2>{a_ext}, array<int,2>{a_str});")
+      c_v = f"tensor<device {tout}, dextents<int,2>, tensor_inline> C(@C@, dextents<int,2>(N, M), array<int,2>{{1, N}});"
+      c_sl, a_use = "C.slice(@GN@*TN, @GM@*TM)", a_sl
+    return f"""
+  {a_v}
+  {c_v}
   tensor<device {tin}, dextents<int,2>, tensor_inline> B(@B@, dextents<int,2>{b_ext}, array<int,2>{b_str});
-  tensor<device {tout}, dextents<int,2>, tensor_inline> C(@C@, dextents<int,2>(N, M), array<int,2>{{1, N}});
   constexpr auto desc = matmul2d_descriptor(TM, TN, static_cast<int>(dynamic_extent), {str(ta).lower()}, {str(tb).lower()}, false);
   matmul2d<desc, execution_simdgroups<{SG}>> op;
-  auto mA = {a_sl};
+  auto mAx = {a_use};
   auto mB = {b_sl};
-  auto acc = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), {acc_t}>();
+  auto acc = op.get_destination_cooperative_tensor<decltype(mAx), decltype(mB), {acc_t}>();
   #pragma unroll
   for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0;
-  op.run(mA, mB, acc);
-  auto out = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), {tout}>();
+  op.run(mAx, mB, acc);
+  auto out = op.get_destination_cooperative_tensor<decltype(mAx), decltype(mB), {tout}>();
   #pragma unroll
   for (uint16_t i = 0; i < out.get_capacity(); ++i) if (out.is_valid_element(i)) out[i] = ({tout})acc[i];
-  out.store(C.slice(@GN@*TN, @GM@*TM));
+  out.store({c_sl});"""
+  # relaxed_precision stays false and the accumulator is float (int for int8 inputs), the result is rounded once on the way out
+  code = f"""{{
+  using namespace mpp::tensor_ops;
+  const int M = @M@;
+  constexpr int N = {N}, K = {K}, TM = {TM}, TN = {TN};
+  if (@GM@ * TM >= M) return;
+  if ((@GM@ + 1) * TM <= M) {{{body(True)}
+  }} else {{{body(False)}
+  }}
   (void)@L@;
 }}"""
   code = code.replace("{", "{{").replace("}", "}}")
-  for i,tok in enumerate(("@C@", "@A@", "@B@", "@GN@", "@GM@", "@L@")): code = code.replace(tok, "{"+str(i)+"}")
+  for i,tok in enumerate(("@C@", "@A@", "@B@", "@GN@", "@GM@", "@L@", "@M@")): code = code.replace(tok, "{"+str(i)+"}")
   return code
 
 def _nax_kernel(tin:DType, tout:DType, bs:int, M:int, N:int, K:int, ta:bool, tb:bool):
   TM, TN, SG = nax_tile(M)
   def fxn(C:UOp, A:UOp, B:UOp) -> UOp:
-    code = _msl(MM_IN[tin], MM_OUT[tout], M, N, K, TM, TN, SG, ta, tb)
+    code = _msl(MM_IN[tin], MM_OUT[tout], 0, N, K, TM, TN, SG, ta, tb)
+    mv = _dyn("nax_m", M)
     b = UOp.range(bs, 0, AxisType.GLOBAL)
-    gm = UOp.range(math.ceil(M/TM), 1, AxisType.GLOBAL)
+    # a static grid, rounded up to a power of two so one compile covers a whole octave of M. surplus threadgroups exit at the top
+    gm = UOp.range(1 << max(0, (math.ceil(M/TM) - 1).bit_length()), 1, AxisType.GLOBAL)
     gn = UOp.range(math.ceil(N/TN), 2, AxisType.GLOBAL)
     # matmul2d with execution_simdgroups<SG> is only defined when the threadgroup is exactly SG simdgroups
     lid = UOp.range(32*SG, 3, AxisType.LOCAL)
     c, a, w = C.flatten(), A.flatten(), B.flatten()
-    call = UOp.native(code, fmt=True).call(c.index(b*(M*N)), a.index(b*(M*K)), w.index(b*(K*N)), gn, gm, lid)
-    name = f"nax_{'b'*(bs>1)}mm{'_ta'*ta}{'_tb'*tb}_{M}_{N}_{K}"
+    call = UOp.native(code, fmt=True).call(c.index(b*(M*N)), a.index(b*(M*K)), w.index(b*(K*N)), gn, gm, lid, mv)
+    name = f"nax_{'b'*(bs>1)}mm{'_ta'*ta}{'_tb'*tb}_t{TM}_{N}_{K}"
     return c.after(call.end(b, gm, gn, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
   return fxn
 
@@ -134,10 +161,11 @@ def nax_dot(x:Tensor, w:Tensor, dtype:DTypeLike|None) -> Tensor|None:
 # tensor, row max/sum with reduce_rows, P in half fed straight back as the left input of O += P V.
 # cooperative inputs and row maps only exist for single simdgroup ops, so the threadgroup is SG independent simdgroups.
 
-def _attn_msl(tin:str, LQ:int, LK:int, D:int, DV:int, BQ:int, BK:int, SG:int, causal:bool, scale:float) -> str:
+def _attn_msl(tin:str, D:int, DV:int, BQ:int, BK:int, SG:int, causal:bool, scale:float) -> str:
   code = f"""{{
   using namespace mpp::tensor_ops;
-  constexpr int LQ = {LQ}, LK = {LK}, D = {D}, DV = {DV}, BQ = {BQ}, BK = {BK};
+  const int LQ = @LQ@, LK = @LK@;
+  constexpr int D = {D}, DV = {DV}, BQ = {BQ}, BK = {BK};
   // the softmax runs in base 2, so the score scale carries log2(e)
   constexpr float SCALE = {scale!r}f;
   threadgroup float rowbuf[{SG}][BQ];
@@ -220,7 +248,7 @@ def _attn_msl(tin:str, LQ:int, LK:int, D:int, DV:int, BQ:int, BK:int, SG:int, ca
   }}
 }}"""
   code = code.replace("{", "{{").replace("}", "}}")
-  for i,tok in enumerate(("@O@", "@Q@", "@K@", "@V@", "@GQ@", "@L@")): code = code.replace(tok, "{"+str(i)+"}")
+  for i,tok in enumerate(("@O@", "@Q@", "@K@", "@V@", "@GQ@", "@L@", "@LQ@", "@LK@")): code = code.replace(tok, "{"+str(i)+"}")
   return code
 
 ATTN_BQ, ATTN_BK, ATTN_SG = 16, 32, 2
@@ -232,14 +260,16 @@ def _kv_batch(b:UOp, hq:int, hkv:int) -> UOp:
 def _attn_kernel(tin:DType, bh:int, LQ:int, LK:int, D:int, DV:int, causal:bool, hq:int=1, hkv:int=1):
   BQ, BK, SG = ATTN_BQ, ATTN_BK, ATTN_SG
   def fxn(O:UOp, Q:UOp, K:UOp, V:UOp) -> UOp:
-    code = _attn_msl(NAX_IN[tin], LQ, LK, D, DV, BQ, BK, SG, causal, math.log2(math.e) / math.sqrt(D))
+    code = _attn_msl(NAX_IN[tin], D, DV, BQ, BK, SG, causal, math.log2(math.e) / math.sqrt(D))
+    # the sequence lengths are bound runtime ints: one Metal compile serves every LQ/LK instead of one per shape
+    lq, lk = _dyn("nax_lq", LQ), _dyn("nax_lk", LK)
     b = UOp.range(bh, 0, AxisType.GLOBAL)
-    gq = UOp.range(math.ceil(LQ/(BQ*SG)), 1, AxisType.GLOBAL)
+    gq = UOp.range((lq + (BQ*SG-1)) // (BQ*SG), 1, AxisType.GLOBAL)
     lid = UOp.range(32*SG, 2, AxisType.LOCAL)
     o, q, k, v = O.flatten(), Q.flatten(), K.flatten(), V.flatten()
     kvb = _kv_batch(b, hq, hkv)
-    call = UOp.native(code, fmt=True).call(o.index(b*(LQ*DV)), q.index(b*(LQ*D)), k.index(kvb*(LK*D)), v.index(kvb*(LK*DV)), gq, lid)
-    name = f"nax_attn{'_causal'*causal}{'_gqa'*(hq != hkv)}_{LQ}_{LK}_{D}_{DV}"
+    call = UOp.native(code, fmt=True).call(o.index(b*(lq*DV)), q.index(b*(lq*D)), k.index(kvb*(lk*D)), v.index(kvb*(lk*DV)), gq, lid, lq, lk)
+    name = f"nax_attn{'_causal'*causal}{'_gqa'*(hq != hkv)}_{D}_{DV}"
     return o.after(call.end(b, gq, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
   return fxn
 
