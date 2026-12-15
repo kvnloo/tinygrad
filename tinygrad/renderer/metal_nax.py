@@ -314,7 +314,7 @@ _DEC_MAIN = r"""{
   constexpr int SG = $SG$, LPK = $LPK$, KPS = 32 / LPK, G = SG * KPS, UNR = $UNR$;
   constexpr int VK = $VK$, VV = $VV$, NVK = D / VK, NVV = DV / VV;
   constexpr int CK = (NVK + LPK - 1) / LPK, CV = (NVV + LPK - 1) / LPK;
-  constexpr bool CAUSAL = $CAUSAL$;
+  constexpr int CAUSAL = $CAUSAL$;  // 0 none, 1 top-left (query row i sees keys <= i), 2 bottom-right (the LQ queries are the LAST LQ positions: row i sees keys <= LK-LQ+i)
   constexpr float SCALE = $SCALE$f;
   typedef $RAWK$ rawk_t;
   typedef $RAWV$ rawv_t;
@@ -337,7 +337,7 @@ _DEC_MAIN = r"""{
     const bool ok = r < REP * LQ;
     const int lq = ok ? r % LQ : 0;
     const long qr = ok ? (long)((batch * HQ + kvh * REP + r / LQ) * LQ + lq) : 0;
-    rend[i] = !ok ? 0 : (CAUSAL ? min(LK, lq + 1) : LK);
+    rend[i] = !ok ? 0 : (CAUSAL == 0 ? LK : CAUSAL == 1 ? min(LK, lq + 1) : max(0, LK - LQ + lq + 1));
     m[i] = -INFINITY;
     l[i] = 0.0f;
     #pragma unroll
@@ -462,7 +462,7 @@ def _dec_kernel(tin:DType, B:int, hq:int, hkv:int, LQ:int, LK:int, D:int, DV:int
   T = NAX_IN[tin]
   split = plan["NSPLIT"] > 1
   consts = dict(LQ=LQ, LK=LK, D=D, DV=DV, HQ=hq, HKV=hkv, RB=plan["RB"], NSPLIT=plan["NSPLIT"], CHUNK=plan["CHUNK"], ROWS=plan["ROWS"],
-                SG=DEC_SG, LPK=plan["LPK"], UNR=DEC_UNR, VK=plan["VK"], VV=plan["VV"], CAUSAL=str(causal).lower(),
+                SG=DEC_SG, LPK=plan["LPK"], UNR=DEC_UNR, VK=plan["VK"], VV=plan["VV"], CAUSAL=int(causal),
                 SCALE=repr(math.log2(math.e) / math.sqrt(D)), RAWK=_DEC_RAW[plan["VK"]], RAWV=_DEC_RAW[plan["VV"]], CVT=_DEC_CVT[T], T=T)
   body = _DEC_MAIN.replace("$STORE$", _DEC_STOREN if split else _DEC_STORE1)
   code = _tmpl(body, consts, ("@O@", "@Q@", "@K@", "@V@", "@GB@", "@GR@", "@GS@", "@L@"))
@@ -473,7 +473,7 @@ def _dec_kernel(tin:DType, B:int, hq:int, hkv:int, LQ:int, LK:int, D:int, DV:int
     lid = UOp.range(32*DEC_SG, 3, AxisType.LOCAL)
     o, q, k, v = O.flatten(), Q.flatten(), K.flatten(), V.flatten()
     call = UOp.native(code, fmt=True).call(o.index(0), q.index(0), k.index(0), v.index(0), b, rb, sp, lid)
-    name = f"nax_decode{'_causal'*causal}{'_split'*split}_{hq}_{hkv}_{LQ}_{LK}_{D}_{DV}"
+    name = f"nax_decode{'_causal'*(causal==1)}{'_spec'*(causal==2)}{'_split'*split}_{hq}_{hkv}_{LQ}_{LK}_{D}_{DV}"
     return o.after(call.end(b, rb, sp, lid)).sink(arg=KernelInfo(name=name, opts_to_apply=()))
   return fxn
 
@@ -489,7 +489,16 @@ def _dec_combine_kernel(tin:DType, DV:int, plan:dict):
     return o.after(call.end(row, lid)).sink(arg=KernelInfo(name=f"nax_decode_combine_{plan['NSPLIT']}_{plan['ROWS']}_{DV}", opts_to_apply=()))
   return fxn
 
-def nax_sdpa(q:Tensor, k:Tensor, v:Tensor, attn_mask, dropout_p:float, is_causal:bool, reference, enable_gqa:bool=False) -> Tensor|None:
+def nax_spec_sdpa(q:Tensor, k:Tensor, v:Tensor, enable_gqa:bool=True) -> Tensor|None:
+  """speculative-verify attention: q is (..., hq, LQ, D) holding the LAST LQ positions of a length-LK sequence, k/v are (..., hkv, LK, D)
+  already including those LQ positions. query row i attends to keys <= LK-LQ+i. the hq/hkv x LQ rows of one KV head are flattened into one
+  pass over K/V (4 GQA x 4 draft positions = 16 rows) so a draft verify streams the KV cache once. inference only (no gradient)."""
+  def reference(q, k, v):
+    raise RuntimeError("nax_spec_sdpa is inference only")
+  if q.shape[-2] >= ATTN_BQ: return None
+  return nax_sdpa(q, k, v, None, 0.0, 2, reference, enable_gqa)
+
+def nax_sdpa(q:Tensor, k:Tensor, v:Tensor, attn_mask, dropout_p:float, is_causal:bool|int, reference, enable_gqa:bool=False) -> Tensor|None:
   """fused attention on the neural accelerators, or None when this call does not qualify. reference(q, k, v) is the
   unfused definition, its gradient is the backward. with enable_gqa k and v have fewer heads (dim -3) than q and are read in place"""
   if attn_mask is not None or dropout_p != 0.0 or q.ndim < 2 or not (q.dtype == k.dtype == v.dtype) or q.dtype not in NAX_IN: return None
