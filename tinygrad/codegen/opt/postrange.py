@@ -167,8 +167,7 @@ class Scheduler:
     # TC_CTA_SMEM with TC_CTA_GUARD >= 5: two ADD REDUCEs over the same output ranges and an equal K extent (SwiGLU gate*up) share one
     # K loop, so the tensor core below covers both instead of leaving the second one a scalar K loop
     if TC_CTA_SMEM and TC_CTA_GUARD.value >= 5 and len(reduceops) == 2 and all(r.arg[0] is Ops.ADD and len(r.src) == 2 for r in reduceops):
-      r0, r1 = reduceops
-      k0, k1 = r0.src[1], r1.src[1]
+      (r0, r1), (k0, k1) = reduceops, [r.src[1] for r in reduceops]
       if k0 is not k1 and set(r0.ranges) == set(r1.ranges) and k0.op is k1.op is Ops.RANGE and k0.src[0].op is k1.src[0].op is Ops.CONST \
          and k0.src[0].arg == k1.src[0].arg and k0 not in r1.src[0].ranges and k1 not in r0.src[0].ranges:
         self.ast = self.ast.substitute({k1: k0}, name="tc sibling reduce k")
@@ -213,20 +212,16 @@ class Scheduler:
             continue
 
           if use_tensor_cores != 2:
-            sib = [x for x in self.reduceops if axes[2] in x.src[1:]]
-            if not sib: raise ValueError("no reduce over the tensor core K axis")
+            if not (sib:=[x for x in self.reduceops if axes[2] in x.src[1:]]): raise ValueError("no reduce over the tensor core K axis")
             if len(sib) > 1:
               # sibling REDUCEs (see above): each one needs a MUL whose operands span the same ranges as the first one's, in the same order
               def oprs(r:UOp) -> tuple|None:
                 m = r.src[0].src[0] if r.src[0].op is Ops.CAST else r.src[0]
-                if m.op is not Ops.MUL: return None
-                return tuple(frozenset(x.ranges) for x in m.src)
+                return None if m.op is not Ops.MUL else tuple(frozenset(x.ranges) for x in m.src)
               if len(sib) != 2 or None in (o:=[oprs(x) for x in sib]) or o[0] != o[1]:
                 self.ast = ast
                 raise KernelOptError("sibling reduces are not the same tensor core shape")
-            new_tc = {}
-            for reduceop in sib: new_tc[reduceop] = self._tc_uop(reduceop, tc, ne)
-            self.ast = self.ast.substitute(new_tc)
+            self.ast = self.ast.substitute({r: self._tc_uop(r, tc, ne) for r in sib})
           return axes
     self.ast = unmerged
     return None

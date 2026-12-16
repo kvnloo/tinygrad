@@ -297,13 +297,8 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
     if u in stop or u.op is Ops.CONST: return [u]
     if u.op is Ops.INDEX: return [u] if u.src[0].op is Ops.PARAM and set(u.ranges) <= rngs else None
     if u.op not in GroupOp.Elementwise or u.op in {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ, Ops.BITCAST}: return None
-    ret: list[UOp] = []
-    for x in u.src:
-      if (l:=pointwise(x, stop, rngs)) is None: return None
-      ret += l
-    return ret
-  ss = [u for u in sink.toposort() if u.op is Ops.STORE]
-  if len(ss) != 1 or len(ss[0].src) != 2: return False
+    return None if None in (ls:=[pointwise(x, stop, rngs) for x in u.src]) else [y for l in ls if l is not None for y in l]
+  if len(ss:=[u for u in sink.toposort() if u.op is Ops.STORE]) != 1 or len(ss[0].src) != 2: return False
   if level == 1: rs = [bare(ss[0].src[1])]
   else:
     rs = [u for u in ss[0].src[1].toposort() if u.op is Ops.REDUCE]
@@ -314,49 +309,35 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
 def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, bare) -> bool:
   # one ADD REDUCE over two output ranges and a K axis; level 4 also takes a K axis split in two by a head-major operand (k = h*hd+d)
   if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) in ((2, 3) if level >= 4 else (2,)) and len(r.ranges) == 2): return False
-  ks = list(r.src[1:])
-  if any(i.op is not Ops.RANGE or i.src[0].op is not Ops.CONST for i in list(r.ranges)+ks): return False
-  m = bare(r.src[0])
-  if m.op is not Ops.MUL or len(m.src) != 2: return False
+  ks, m = list(r.src[1:]), bare(r.src[0])
+  if any(i.op is not Ops.RANGE or i.src[0].op is not Ops.CONST for i in list(r.ranges)+ks) or m.op is not Ops.MUL or len(m.src) != 2: return False
   K = prod(i.src[0].arg for i in ks)
-  def at(x:UOp, env:dict[UOp, int]) -> int|None:
-    v = x.substitute({u: u.const_like(n) for u, n in env.items()}).simplify()
-    return v.arg if v.op is Ops.CONST else None
+  def at(x, env) -> int|None: return v.arg if (v:=x.substitute({u: u.const_like(n) for u, n in env.items()}).simplify()).op is Ops.CONST else None
   def kdense(x:UOp) -> bool:
     # a row-major [N, K] or [K, N] PARAM load over one output range and the (possibly split) K axis
     if len(ks) == 1: return dense(x, ks[0])
     if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM or set(ks) - set(x.ranges): return False
     if len(os_:=[i for i in x.ranges if i not in ks]) != 1: return False
-    o, n = os_[0], os_[0].src[0].arg
-    k0n, k1n = ks[0].src[0].arg, ks[1].src[0].arg
+    o, n, k0n, k1n = os_[0], os_[0].src[0].arg, ks[0].src[0].arg, ks[1].src[0].arg
     pts = [{o: 0, ks[0]: 0, ks[1]: 0}, {o: 1, ks[0]: 0, ks[1]: 0}, {o: 0, ks[0]: 1, ks[1]: 0}, {o: 0, ks[0]: 0, ks[1]: 1},
            {o: n-1, ks[0]: k0n-1, ks[1]: k1n-1}, {o: n//3, ks[0]: k0n//2, ks[1]: 3 % k1n}]
     def kf(e): return e[ks[0]] * ks[1].src[0].arg + e[ks[1]]
-    vals = [at(x.src[1], e) for e in pts]
-    return any(all(v == f(e) for v, e in zip(vals, pts)) for f in (lambda e: e[o]*K + kf(e), lambda e: kf(e)*n + e[o]))
-  def affine(x:UOp) -> bool:
-    return x.op is Ops.INDEX and len(x.src) == 2 and x.src[0].op is Ops.PARAM and bool(set(ks) & set(x.ranges)) and len(x.ranges) >= 2
+    return any(all(v == f(e) for v, e in zip([at(x.src[1], e) for e in pts], pts)) for f in (lambda e: e[o]*K + kf(e), lambda e: kf(e)*n + e[o]))
+  def affine(x): return x.op is Ops.INDEX and len(x.src) == 2 and x.src[0].op is Ops.PARAM and bool(set(ks) & set(x.ranges)) and len(x.ranges) >= 2
   def weight(x:UOp) -> bool: return kdense(x) and all(i.src[0].arg >= 1024 for i in x.ranges if i not in ks) and K >= 1024
-  relaxed = multi or len(ks) > 1
-  leaves: list[UOp] = []
+  relaxed, leaves = multi or len(ks) > 1, list[UOp]()
   for x in m.src:
-    if kdense(x):
-      leaves.append(x)
-      continue
-    if level <= 2: return False
-    if (ls:=pointwise(x, set(), set(r.ranges)|set(ks))) is None: return False
-    if any(kdense(l) for l in ls):
-      leaves += [l for l in ls if kdense(l)]
-      continue
-    if level < 4 or not any(affine(l) for l in ls): return False
-    relaxed = True
+    if kdense(x): leaves.append(x)
+    elif level <= 2 or (ls:=pointwise(x, set(), set(r.ranges)|set(ks))) is None: return False
+    elif any(kdense(l) for l in ls): leaves += [l for l in ls if kdense(l)]
+    elif level < 4 or not any(affine(l) for l in ls): return False
+    else: relaxed = True
   if relaxed and not any(weight(l) for l in leaves): return False
   # N: the output range of the (dense) weight operand
   N = max((i.src[0].arg for l in leaves for i in l.ranges if i not in ks and i in r.ranges), default=0)
-  sm89 = getattr(ren.target, "arch", "") == "sm_89"
   # sm_89 below level 5: the staged 128x128 tile walking N fastest loses on wide up projections and at M < 1024 (L4 weight re-reads);
   # level 5 launches the smaller grid dim fastest (heuristic _cta_smem_tiles) and drops both rules
-  sm89 = sm89 and level < 5
+  sm89 = getattr(ren.target, "arch", "") == "sm_89" and level < 5
   if sm89 and (nk:=TC_CTA_SM89_NK.value) and N >= nk * K: return False
   if (min_m:=TC_CTA_MIN_M.value) < 0: min_m = 1024 if sm89 and not (TC_CTA_SM89_NK.value and K >= TC_CTA_SM89_NK.value * N) else 0
   return not any(i.src[0].arg < min_m for i in r.ranges)

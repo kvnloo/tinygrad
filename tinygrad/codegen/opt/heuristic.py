@@ -8,12 +8,8 @@ from tinygrad.codegen.opt.postrange import Scheduler
 
 # O17 explicit/auto tile table: (up_m, up_n, lo_m, lo_n, min_ctas_a100, min_ctas_l4)
 # After TC (N=8, M=16, K=16): BM = 16*up_m*lo_m, BN = 8*up_n*lo_n, threads = 32*lo_m*lo_n
-_O17_TILE_MAP: dict[str, tuple[int, int, int, int]] = {
-  "128x256_8w": (4, 8, 2, 4), "256x128_8w": (4, 8, 4, 2),
-  "128x128_4w": (4, 8, 2, 2), "128x128_8w": (4, 4, 2, 4),
-  "64x128_4w":  (2, 8, 2, 2), "128x64_4w":  (4, 4, 2, 2),
-  "64x64_4w":   (2, 4, 2, 2), "128x32_2w":  (4, 4, 2, 1),
-}
+_O17_TILE_MAP: dict[str, tuple[int, int, int, int]] = {"128x256_8w": (4, 8, 2, 4), "256x128_8w": (4, 8, 4, 2), "128x128_4w": (4, 8, 2, 2),
+  "128x128_8w": (4, 4, 2, 4), "64x128_4w": (2, 8, 2, 2), "128x64_4w": (4, 4, 2, 2), "64x64_4w": (2, 4, 2, 2), "128x32_2w": (4, 4, 2, 1)}
 
 def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], ku:int, um:int, un:int, lm:int, ln:int) -> Scheduler|None:
   tk, rngs = k.copy(), list(tc_rngs)
@@ -27,40 +23,29 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], ku:int, um:int, un:int, lm:int
   return tk
 
 def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
-  ku = TC_CTA_KUP.value  # K upcast: 2 -> K tile 32 per barrier, 1 -> K tile 16 (no partial-sum adds)
-  if TC_CTA_SMEM.value < 3:
-    # O15 exact tile picker (byte-identical)
-    best = None
-    for ln in (4, 2, 1):
-      if (tk:=_try_cta_tile(k, tc_rngs, ku, 4, 4, 2, ln)) is None: continue
-      best = tk
-      if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= 128, False): break
-    # TC_CTA_GUARD >= 5: launch the smaller CTA grid dim fastest (the last global is blockIdx.x), so the CTAs in flight share the tiles of the
-    # larger operand (the weight of a wide projection) through L2 instead of each streaming them from DRAM again
-    if best is not None and TC_CTA_GUARD.value >= 5 and len(g:=best.axes_of(AxisType.GLOBAL)) == 2 and \
-       resolve(best.full_shape[g[1]] > best.full_shape[g[0]], False):
-      try: best.apply_opt(Opt(OptOps.SWAP, g[0], g[1]))
-      except KernelOptError: pass
-    return best
+  # K upcast (TC_CTA_KUP): 2 -> K tile 32 per barrier, 1 -> K tile 16 (no partial-sum adds). TC_CTA_SMEM < 3 keeps the O15 exact tile picker
+  # (byte-identical): 128x(8*4*ln) tiles for ln in 4, 2, 1, the first one with >= 128 CTAs
+  ku, o15 = TC_CTA_KUP.value, TC_CTA_SMEM.value < 3
   # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
-  if (ov:=TC_CTA_TILE.value) and ov in _O17_TILE_MAP:
-    if (tk:=_try_cta_tile(k, tc_rngs, ku, *_O17_TILE_MAP[ov])) is not None: return tk
-  is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
-  n_sm = 58 if is_l4 else 108
-  # 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3
-  # drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects KG=4/BK64 full-cache-line rows).
-  cands = [
-    (4, 8, 2, 2, 3 * n_sm),   # 128x128 (4w, 64x64 warp, 2 CTAs/SM)
-    (2, 8, 2, 2, n_sm),       # 64x128  (4w, 32x64 warp, >=2 CTAs/SM)
-    (4, 4, 2, 2, n_sm),       # 128x64  (4w, 64x32 warp)
-    (2, 4, 2, 2, 1),          # 64x64   (4w, 32x32 warp)
-    (4, 4, 2, 1, 1),          # 128x32  (2w)
-  ]
+  if not o15 and (ov:=TC_CTA_TILE.value) in _O17_TILE_MAP and (tk:=_try_cta_tile(k, tc_rngs, ku, *_O17_TILE_MAP[ov])) is not None: return tk
+  n_sm = 58 if getattr(k.ren.target, "arch", "") == "sm_89" else 108
+  # O17 candidates (up_m, up_n, lo_m, lo_n, min CTAs): 128x128 (4w, 64x64 warp, 2 CTAs/SM), 64x128 (4w, 32x64 warp, >=2 CTAs/SM),
+  # 128x64 (4w, 64x32 warp), 64x64 (4w, 32x32 warp), 128x32 (2w). 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require
+  # >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3 drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects
+  # KG=4/BK64 full-cache-line rows).
+  cands = [(4, 4, 2, ln, 128) for ln in (4, 2, 1)] if o15 else \
+    [(4, 8, 2, 2, 3 * n_sm), (2, 8, 2, 2, n_sm), (4, 4, 2, 2, n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
   best = None
   for um, un, lm, ln, min_g in cands:
     if (tk:=_try_cta_tile(k, tc_rngs, ku, um, un, lm, ln)) is None: continue
     best = tk
     if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= min_g, False): break
+  # O15 with TC_CTA_GUARD >= 5: launch the smaller CTA grid dim fastest (the last global is blockIdx.x), so the CTAs in flight share the tiles
+  # of the larger operand (the weight of a wide projection) through L2 instead of each streaming them from DRAM again
+  if o15 and best is not None and TC_CTA_GUARD.value >= 5 and len(g:=best.axes_of(AxisType.GLOBAL)) == 2 and \
+     resolve(best.full_shape[g[1]] > best.full_shape[g[0]], False):
+    try: best.apply_opt(Opt(OptOps.SWAP, g[0], g[1]))
+    except KernelOptError: pass
   return best
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
