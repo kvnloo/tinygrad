@@ -73,7 +73,7 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
   assert d.dtype in TRANSCENDENTAL_DTYPES
   # https://stackoverflow.com/questions/30463616/payne-hanek-algorithm-implementation-in-c/30465751#30465751
   # 190 bits of 2/pi for Payne-Hanek style argument reduction
-  two_over_pi_f = [0x00000000, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410]
+  two_over_pi_f = [0x00000000, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410, 0x7f9458ea]
 
   intermediate_dtype = dtypes.float32 if d.dtype == dtypes.float16 else d.dtype
 
@@ -86,7 +86,7 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
 
   def _take(an:UOp, offset:int, count:int=0) -> UOp:
     """an = two_over_pi_f[i+offset]"""
-    if count+offset < len(two_over_pi_f) - 1:
+    if count+offset < len(two_over_pi_f):
       an = i.ne(count).where(_take(an, offset, count=count+1), an.const_like(two_over_pi_f[count+offset]))
     return an
   def _shl_lazy(x:UOp, y:UOp): return (x.cast(dtypes.uint64) << y.cast(dtypes.uint64)).cast(dtypes.uint32)
@@ -106,10 +106,10 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
   # round quotient to nearest
   q = shr(p, 62).cast(dtypes.int32)
   p = p & 0x3fffffffffffffff
-  r = (p.cast(intermediate_dtype) * (3.4061215800865545e-19)).cast(d.dtype)
-
-  # if fraction >= 0.5, r -= pi/2, q += 1
-  return (f<0.5).where(r, r - math.pi/2), (f<0.5).where(q, q + 1)
+  # if fraction >= 0.5 (p >= 2^61), complement in uint64 to avoid float cancellation near k*pi/2
+  lo_half = p < 0x2000000000000000
+  r = (lo_half.where(p, 0x4000000000000000 - p).cast(intermediate_dtype) * (3.4061215800865545e-19)).cast(d.dtype)
+  return lo_half.where(r, -r), lo_half.where(q, q + 1)
 
 def cody_waite_reduction(d:UOp) -> tuple[UOp, UOp]:
   """
@@ -161,7 +161,7 @@ def sin_poly_small(d:UOp, q:UOp) -> UOp:
   return r * _ifand(q, 1).where(r.const_like(-1), r.const_like(1))
 
 def sin_poly_large(d:UOp, q:UOp) -> UOp:
-  r = sin_poly(d + _ifand(q, 1).where(d.const_like(math.pi / 2), d.const_like(0)))
+  r = sin_poly(_ifand(q, 1).where(d.const_like(math.pi / 2) - (d < 0).where(-d, d), d))
   return r * _ifand(q, 2).where(r.const_like(-1), r.const_like(1))
 
 # *** toplevel functions for xsin/xlog2/xexp2 ***
