@@ -1,5 +1,7 @@
 import itertools
+from tinygrad.dtype import dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
+from tinygrad.helpers import GGUF_Q8_SCHEDULE
 from tinygrad.helpers import W3A, MV_MAX_BATCH, MV_REUSE, getenv, DEBUG, prod, dedup, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, GroupOp, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
@@ -209,7 +211,16 @@ def matvec(k:Scheduler) -> Scheduler|None:
   if not (mats:=[u for u in loads if any(r in red for r in u.ranges) and any(r not in red for r in u.ranges)]): return None
   mat = max(mats, key=lambda u: (prod(r.vmax+1 for r in u.ranges)*u.dtype.itemsize, -loads.index(u)))
   terms = list((idx:=mat.src[1].get_idx()).split_uop(Ops.ADD))
-  if (ku:=next((t for t in terms if t.op is Ops.RANGE and t in red), None)) is None: return None
+  # Only the split Q8 layout has one signed byte per value and one half scale per 32 values.
+  q8 = GGUF_Q8_SCHEDULE and len(mats) == 2 and mat.dtype == dtypes.int8 and any(
+    u.dtype == dtypes.half and u.src[0].nbytes()*16 == mat.src[0].nbytes() for u in mats)
+  term = next((t for t in terms if t.op is Ops.RANGE and t in red), None)
+  if term is None and q8:
+    term = next((t for t in terms if t.op is Ops.MOD and t.src[0] in red and t.src[1].op is Ops.CONST and t.src[1].arg == 32), None)
+  if term is None: return None
+  ku = term if term.op is Ops.RANGE else term.src[0]
+  divisor = int(ku.vmax+1) if term is ku else int(term.src[1].arg)
+  if divisor <= 0 or (ku.vmax+1)%divisor: return None
   red_sz, out_sz = prod(r.vmax+1 for r in red), prod(r.vmax+1 for r in mat.ranges if r not in red)
   # bytes one matrix row reads from the matrix (every load indexed by its rows) and from the vector (every other load)
   rows_of = [r for r in mat.ranges if r not in red]
@@ -225,7 +236,7 @@ def matvec(k:Scheduler) -> Scheduler|None:
   vec_bytes, lanes, cta = getenv("MV_VEC_BYTES", 16), getenv("MV_THREADS_PER_ROW", 32), getenv("MV_CTA_THREADS", 128)
   if min(vec_bytes, lanes, cta) <= 0: return None
   widths = [v for v in k.ren.vector_widths(mat.dtype) if v*mat.dtype.itemsize <= vec_bytes]
-  vec = next((v for v in widths if (ku.vmax+1)%v == 0 and all(t is ku or t.divides(v) is not None for t in terms)), 1)
+  vec = next((v for v in widths if v > 0 and divisor%v == 0 and all(t is term or t.divides(v) is not None for t in terms)), 1)
   # the matrix's other reduce axes by stride (the next contiguous run first), then any other reduce axis
   def stride(r:UOp) -> int: return next((int(t.src[1].arg) for t in terms if t.op is Ops.MUL and t.src[0] is r and t.src[1].op is Ops.CONST), 1<<62)
   mat_red = sorted([r for r in red if r is not ku and r in idx.ranges], key=lambda r: (stride(r), r.arg))
@@ -253,7 +264,9 @@ def matvec(k:Scheduler) -> Scheduler|None:
     thr = lanes//locals_along_reduce(chain, lanes)
     # rows per thread, only for full width matrix loads: enough that the vector bytes loaded per row don't exceed its matrix bytes
     full = vec*mat.dtype.itemsize >= getenv("MV_LOAD_BYTES", 16)
-    rows = pow2_div(out_axes[0].vmax+1, min(getenv("MV_ROWS_PER_THREAD", 4), max(1, -(-vec_row//max(1, mat_row))))) if full else 1
+    cap = 1 if q8 else getenv("MV_ROWS_PER_THREAD", 4)
+    if cap <= 0: return None
+    rows = pow2_div(out_axes[0].vmax+1, min(cap, max(1, -(-vec_row//max(1, mat_row))))) if full else 1
     # narrow vectors (GGUF blocks are only 2 byte aligned) keep too few bytes in flight per thread: unroll the next blocks of the matrix
     for i,r in enumerate(chain):
       if (n:=getenv("MV_LOAD_BYTES", 16)//(vec*mat.dtype.itemsize*rows)) > 1 and (d:=pow2_div(int(r.vmax+1), n)) > 1:
