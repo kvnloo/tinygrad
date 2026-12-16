@@ -175,12 +175,9 @@ def _match_ldm_fragments(wmmas:list[UOp], plan_map:dict[UOp, tuple], lenv:dict[U
     b0, H0, W0, R = plan_map[p]
     if p.dtype != frag.dtype or p.dtype.itemsize != 2 or H0 <= 1 or W0 < 16: continue
     E = len(frag.src)
-    rows_l, cols_l = [], []
-    for _, idx_u in elems:  # type: ignore[misc]
-      arr = (np.broadcast_to(_eval(idx_u, env, memo), (n_warps * 32,)) - b0).reshape(n_warps, 32)
-      rows_l.append(arr // R)
-      cols_l.append(arr % R)
-    rows_a, cols_a = np.stack(rows_l), np.stack(cols_l)
+    # tile-relative offset of every element for every (warp, lane), as rows and columns of the R-pitch tile
+    off = np.stack([(np.broadcast_to(_eval(idx_u, env, memo), (n_warps * 32,)) - b0).reshape(n_warps, 32) for _, idx_u in elems])  # type: ignore[misc]
+    rows_a, cols_a = off // R, off % R
     exp_mn, exp_k = (exp_a_m, exp_a_k) if E == 8 else (exp_b_n, exp_b_k)
     mn_sz = 16 if E == 8 else 8
     for trans in (False, True):
@@ -351,9 +348,8 @@ def _apply(sink:UOp, ren) -> UOp:
   T = prod(lsz)
   var, vmax = gsp + list(ks), [n - 1 for n in gsz + Ks]
   budget, slot = _smem_state(topo, ren)
-  base_plans = []
-  for p, lds in _operand_loads(topo, wmmas, r).items():
-    if (plan:=_plan_operand(p, lds, var, vmax, lenv, T)) is not None: base_plans.append((p, lds, *plan))
+  base_plans = [(p, lds, *plan) for p, lds in _operand_loads(topo, wmmas, r).items()
+                if (plan:=_plan_operand(p, lds, var, vmax, lenv, T)) is not None]
   if not base_plans: raise _Skip("no operand to stage")
   use_swizzle = bool(TC_CTA_SWIZZLE.value)
   KG, S, raw_plans = _try_kgroup(base_plans, Ki, K, T, budget, use_swizzle)
@@ -371,9 +367,7 @@ def _apply(sink:UOp, ren) -> UOp:
 
   bufs = []
   for p, lds, b0, _, _, H, W, R, coef, vec, pad, swiz, stage, k_axis, step in raw_plans:
-    gbase = _sconst(b0)
-    for v, c in zip(gsp, coef):
-      if c: gbase = gbase + v * _sconst(c)
+    gbase = sum((v * _sconst(c) for v, c in zip(gsp, coef) if c), _sconst(b0))
     # global offset of K block kb: a split K axis walks nI blocks of its inner loop per outer step
     def gaddr(kb:UOp, goff:UOp, gbase=gbase, kc=coef[len(gsp):]) -> UOp:
       if len(kc) == 1: return gbase + kb * _sconst(kc[0]) + goff
@@ -389,11 +383,8 @@ def _apply(sink:UOp, ren) -> UOp:
   rnext_b = (r_blk < _sconst(K_blk - (S - 1))).where(r_blk + sm1, _sconst(K_blk - 1))
   prev_commit: UOp|None = None
   for st in range(S - 1):
-    st_issues = []
-    for p, buf, stage, copies, gaddr, *_ in bufs:
-      b_use = buf if prev_commit is None else buf.after(prev_commit)
-      st_issues += [nat.call(b_use.index(_sconst(st * stage) + soff if st else soff), p.index(gaddr(_sconst(min(st, K_blk - 1)), goff)))
-                    for goff, soff in copies]
+    st_issues = [nat.call((buf if prev_commit is None else buf.after(prev_commit)).index(_sconst(st * stage) + soff if st else soff),
+                          p.index(gaddr(_sconst(min(st, K_blk - 1)), goff))) for p, buf, stage, copies, gaddr, *_ in bufs for goff, soff in copies]
     prev_commit = UOp.native(_COMMIT, fmt=True).call(*st_issues)
   assert prev_commit is not None
   nxt, cur = ((r_blk + sm1) & sm1), (r_blk & sm1)
@@ -441,10 +432,9 @@ def _apply(sink:UOp, ren) -> UOp:
 def _emit_ldmatrix(ldm_matched:dict[UOp, dict], br_map:dict, lane_u:UOp|None, r_sub:UOp|None,
                    repl:dict[UOp, UOp]) -> tuple[tuple[int, int], list[UOp], list[UOp]]:
   # replace the verified WMMA fragments with ldmatrix.m8n8.x4 / .x2 calls: ((x4 count, x2 count), A calls, B calls)
-  a_calls: list[UOp] = []
+  if not ldm_matched or lane_u is None: return (0, 0), [], []
   b_calls: list[UOp] = []
   n_x2 = 0
-  if not ldm_matched or lane_u is None: return (0, 0), a_calls, b_calls
   def vtype(dt:DType, count:int) -> str: return f"{'half' if dt == dtypes.half else 'nv_bfloat16'}{count}"
   def ldm(fn:str, info:dict, row:UOp, col:UOp, count:int) -> UOp:
     br, cur_off, H, tile = br_map[info["p"]]
@@ -455,11 +445,9 @@ def _emit_ldmatrix(ldm_matched:dict[UOp, dict], br_map:dict, lane_u:UOp|None, r_
   lo7, mid8 = lane_u & _sconst(7), ((lane_u >> _sconst(3)) & _sconst(1)) << _sconst(3)
 
   # 1. A fragments (8 elems -> ldmatrix.m8n8.x4[.trans])
-  for info in ldm_matched.values():
-    if info["kind"] != "a": continue
-    c_u = ldm("__ldm_x4_trans", info, lo7 + hi8, mid8, 8) if info["trans"] else ldm("__ldm_x4", info, lo15, hi8, 8)
-    repl[info["frag"]] = c_u
-    a_calls.append(c_u)
+  a_infos = [info for info in ldm_matched.values() if info["kind"] == "a"]
+  a_calls = [ldm("__ldm_x4_trans", info, lo7 + hi8, mid8, 8) if info["trans"] else ldm("__ldm_x4", info, lo15, hi8, 8) for info in a_infos]
+  repl.update({info["frag"]: c_u for info, c_u in zip(a_infos, a_calls)})
 
   # 2. B fragments (4 elems): greedily pair adjacent (+8 in N) into ONE ldmatrix.m8n8.x4[.trans], remainder -> x2
   b_frags = sorted([info for info in ldm_matched.values() if info["kind"] == "b"],

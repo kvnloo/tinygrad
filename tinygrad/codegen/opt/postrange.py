@@ -219,14 +219,11 @@ class Scheduler:
               # sibling REDUCEs (see above): each one needs a MUL whose operands span the same ranges as the first one's, in the same order
               def oprs(r:UOp) -> tuple|None:
                 m = r.src[0].src[0] if r.src[0].op is Ops.CAST else r.src[0]
-                if m.op is not Ops.MUL: return None
-                return tuple(frozenset(x.ranges) for x in m.src)
+                return tuple(frozenset(x.ranges) for x in m.src) if m.op is Ops.MUL else None
               if len(sib) != 2 or None in (o:=[oprs(x) for x in sib]) or o[0] != o[1]:
                 self.ast = ast
                 raise KernelOptError("sibling reduces are not the same tensor core shape")
-            new_tc = {}
-            for reduceop in sib: new_tc[reduceop] = self._tc_uop(reduceop, tc, ne)
-            self.ast = self.ast.substitute(new_tc)
+            self.ast = self.ast.substitute({r: self._tc_uop(r, tc, ne) for r in sib})
           return axes
     self.ast = unmerged
     return None

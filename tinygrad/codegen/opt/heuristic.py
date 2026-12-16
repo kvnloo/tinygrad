@@ -12,18 +12,15 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], um:int, un:int, lm:int, ln:int
   # after TC (N=8, M=16, K=16): BM = 16*um*lm, BN = 8*un*ln, threads = 32*lm*ln
   tk, rngs = k.copy(), list(tc_rngs)
   try:
-    up, lo = AxisType.UPCAST, AxisType.LOCAL
-    for idx, size, atype in ((1, um, up), (0, un, up), (1, lm, lo), (0, ln, lo)):
-      if size == 1: continue
-      if rngs[idx].src[0].divides(size) is None: raise KernelOptError(f"{size} does not divide axis")
-      rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+    for idx, size, atype in ((1, um, AxisType.UPCAST), (0, un, AxisType.UPCAST), (1, lm, AxisType.LOCAL), (0, ln, AxisType.LOCAL)):
+      # a size that doesn't divide the axis raises KernelOptError in apply_opt
+      if size > 1: rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
   except KernelOptError: return None
   return tk
 
 def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
   # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
-  is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
-  n_sm = 58 if is_l4 else 108
+  n_sm = 58 if getattr(k.ren.target, "arch", "") == "sm_89" else 108
   # 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3
   # drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects KG=4/BK64 full-cache-line rows).
   cands = [
