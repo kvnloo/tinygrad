@@ -9,7 +9,7 @@ from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.runtime.autogen import cuda
 from tinygrad.runtime.support.compiler_cuda import pretty_ptx
-from tinygrad.runtime.support.c import init_c_var
+from tinygrad.runtime.support.c import init_c_var, DLL
 from tinygrad.codegen.hcq2 import ccall, layout_args, patch, make_program, get_call_kernel_args
 if getenv("IOCTL"): import extra.nv_gpu_driver.nv_ioctl  # noqa: F401  # pylint: disable=unused-import
 if DEV.target("CUDA").interface == "MOCK": import test.mockgpu.cuda.cuda  # noqa: F401  # pylint: disable=unused-import
@@ -44,8 +44,8 @@ pm_cuda = PatternMatcher([ # None is the stream
 ])
 
 @functools.cache
-def _driver19():
-  check((lib:=ctypes.CDLL(getenv("O19_LIB", ""))).init19())
+def _driver19(): # ccall links submit19/copy19 by symbol name from DLL._loaded_, so the shim is registered there
+  check((lib:=DLL._loaded_.setdefault("o19", ctypes.CDLL(getenv("O19_LIB", "")))).init19())
   return lib
 
 def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp:
