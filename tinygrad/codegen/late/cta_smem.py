@@ -344,7 +344,7 @@ def _apply(sink:UOp, ren, mode:int) -> UOp:
   one = _sconst(1)
 
   # Match ldmatrix fragments against original per-K16 box (H0, W0)
-  plan_map = {p: (b0, H0, W0, R) for p, _, b0, H0, W0, *_ in raw_plans}
+  plan_map = {p: (b0, H0, W0, R) for p, _, b0, H0, W0, _, _, R, *_ in raw_plans}
   ldm_matched = _match_ldm_fragments(wmmas, plan_map, lenv, zero_env, lsp, lsz) if (use_o17 and TC_CTA_LDM.value) else {}
   ldm_covered_loads: set[UOp] = set()
   for info in ldm_matched.values():
