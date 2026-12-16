@@ -281,7 +281,8 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms),
   4 also up to two REDUCEs sharing the output ranges (SwiGLU gate*up) and affine (non-dense, e.g. head-major) operand loads, for
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
-  K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest. Level >= 4 kernels the cta_smem
+  K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
+  projection realized before the GEMM (prepare materialize_gemm_prologue) so its fragments load with ldmatrix. Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True
@@ -712,7 +713,8 @@ pm_resolve_linear_call = PatternMatcher([
 ])+pm_flatten_linear
 
 schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOAT, DEFAULT_INT, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS,
-                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
+                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE,
+                   TC_CTA_SMEM, TC_CTA_GUARD, TC_OPT, USE_TC)  # the last four gate prepare materialize_gemm_prologue
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:
