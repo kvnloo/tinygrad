@@ -399,6 +399,18 @@ class TestOps(TensorTestCase):
   def test_round_quantization_gradient(self):
     helper_test_op(None, lambda x: x + 0.125 * (x.round() - x), vals=[[-1.2, -0.7, -0.2, 0.2, 0.7, 1.2]])
 
+  def test_round_signed_zero(self):
+    # round to 0 keeps the sign of x, x+0.5 is inexact for large odd integers
+    x = np.array([-0.4, -0.5, -0.0, 0.0, 0.4, 0.5, -1e-45, 1e-45, 8388609.0, -8388609.0, 8388607.5], np.float32)
+    out = Tensor(x).round().numpy()
+    np.testing.assert_equal(out, np.round(x))
+    np.testing.assert_equal(np.signbit(out), np.signbit(np.round(x)))
+
+  def test_round_gradient(self):
+    # round is flat everywhere, including integers, ties, signed zeros and large integers
+    x = Tensor([-3.0, 2.0, -0.0, 0.0, -2.5, 0.5, 1.5, 8388609.0, -1e30, 1e-45])
+    np.testing.assert_equal(x.round().sum().gradient(x)[0].numpy(), np.zeros(10, np.float32))
+
   def test_isinf(self):
     val = [float('-inf'), 0., float('inf'), float('nan'), 1.1]
     helper_test_op(None, torch.isinf, Tensor.isinf, vals=[val], forward_only=True)

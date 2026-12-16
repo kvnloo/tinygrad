@@ -899,7 +899,11 @@ class ElementwiseMixin(CreationMixin):
     ```
     """
     if not self.is_floating_point(): return self
-    return ((self > 0).eq((b := self.trunc() / 2.0).trunc().eq(b))).where((self - 0.5).ceil(), (self + 0.5).floor())
+    # integers (including all large floats) are their own trunc, x+0.5 is inexact there. round to 0 keeps the sign of x
+    # every result comes from trunc so the gradient is 0
+    t = self.trunc()
+    r = ((self > 0).eq((b := t / 2.0).trunc().eq(b))).where((self - 0.5).ceil(), (self + 0.5).floor())
+    return self.eq(t).where(t, r.eq(0).where(t, r))
 
   def sign(self) -> Self:
     """
