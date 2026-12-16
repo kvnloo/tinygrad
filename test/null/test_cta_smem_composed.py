@@ -1,6 +1,6 @@
 import unittest
 from unittest import mock
-from tinygrad import Tensor, dtypes
+from tinygrad import Tensor, Device, dtypes
 from tinygrad.uop.ops import Ops
 from tinygrad.codegen import to_program, to_program_cache, CTA_STATS
 from tinygrad.codegen.late import cta_smem
@@ -82,17 +82,16 @@ class TestCTASmemComposed(unittest.TestCase):
     stats, _ = render(swiglu(M=1024, K=512, N=512), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)
     self.assertEqual(stats["declined"], 1)
 
-if __name__ == '__main__':
-  unittest.main()
-
 def rms_norm(x:Tensor, g:Tensor) -> Tensor:
   return (x.float() * (x.float().square().mean(-1, keepdim=True) + 1e-5).rsqrt()).cast(x.dtype) * g
 
 def gemm_kernels(out:Tensor, ren, **ctx) -> tuple[int, str]:
   # schedule under ctx (the prepare rule reads it), return the kernel count and the source of the last (GEMM) kernel
+  # the prepare rule asks Device for the renderer: patch that attribute, compiled pattern functions keep their own copy of module globals
   to_program_cache.clear()
-  with Context(**ctx), mock.patch("tinygrad.codegen.prepare.cta_smem_supported", return_value=True):
-    asts = [k.src[0] for k in out.schedule_linear().src if k.src and k.src[0].op is Ops.SINK]
+  with Context(**ctx):
+    with mock.patch.object(Device, "renderer_for", return_value=ren):
+      asts = [k.src[0] for k in out.schedule_linear().src if k.src and k.src[0].op is Ops.SINK]
     return len(asts), next(s.arg for s in to_program(asts[-1], ren).src if s.op is Ops.SOURCE)
 
 class TestCTASmemNormOperand(unittest.TestCase):
@@ -133,3 +132,6 @@ class TestCTASmemNormOperand(unittest.TestCase):
       return ((a @ self.w).silu() * (b @ self.w)) @ Tensor.empty(2048, 1024, dtype=dtypes.half)
     y5, y6 = swiglu_down(), swiglu_down()
     self.assertEqual(gemm_kernels(y6, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)[0], gemm_kernels(y5, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)[0])
+
+if __name__ == '__main__':
+  unittest.main()
