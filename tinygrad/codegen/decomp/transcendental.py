@@ -134,10 +134,9 @@ def cody_waite_reduction(d:UOp) -> tuple[UOp, UOp]:
       d = _reduce_d(x.cast(dtypes.float32), q.cast(dtypes.float32)).cast(dtypes.float16)
     else:
       # https://github.com/shibatch/sleef/blob/4e08851f59fc2b545f9c393c6a23dfd311a26308/src/libm/sleefsp.c#L464-L503
-      d = q * -3.1414794921875 + x
-      d = q * -0.00011315941810607910156 + d
-      d = q * -1.9841872589410058936e-09 + d
-      d = q * -1.2154201256553420762e-10 + d
+      d = x + q * -3.1414794921875
+      d = d + q * -0.00011315941810607910156
+      d = d + q * -1.9841872589410058936e-09
     return d
 
   m_1_pi = 0.318309886183790671537767526745028724
