@@ -1,7 +1,7 @@
 from __future__ import annotations
 import ctypes, functools, mmap, struct, time
 from typing import Any, Callable
-from tinygrad.helpers import DEBUG, DEV, getenv, unwrap, to_name
+from tinygrad.helpers import DEBUG, DEV, getenv, to_name
 from tinygrad.device import Device, Buffer, BufferStorage, BufferSpec, Allocator, Compiled, MMIOInterface, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
@@ -61,6 +61,7 @@ Compiled.pm_encode += PatternMatcher([
 # device
 
 class CUDAAllocator(Allocator['CUDADevice']):
+  _pins:dict[int, tuple[int, bool]] = {}  # host addr -> (live device mappings, registered by tinygrad)
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     check((api:=self.dev.api).cuCtxSetCurrent(self.dev.context))
     if options.external_ptr: return BufferStorage(options.external_ptr)
@@ -77,12 +78,16 @@ class CUDAAllocator(Allocator['CUDADevice']):
     if buf.device.split(":")[0] == self.dev.device.split(":")[0]: return BufferStorage(buf._buf)
     if (host:=buf.get_storage().host) is None or host.addr % mmap.PAGESIZE: raise RuntimeError(f"{buf.device} memory is not page aligned host memory")
     check((api:=self.dev.api).cuCtxSetCurrent(self.dev.context))
-    if (status:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 0)) != cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED:
-      check(status) # another device pinned it already
+    # pin once for every context (PORTABLE|DEVICEMAP), registering the same range again from another device fails with 712
+    if (pin:=CUDAAllocator._pins.get(host.addr)) is None:
+      if (st:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 3)) != cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: check(st)
+      pin = (0, st == cuda.CUDA_SUCCESS)  # only unregister what tinygrad registered
+    CUDAAllocator._pins[host.addr] = (pin[0] + 1, pin[1])
     addr = init_c_var(api.CUdeviceptr, lambda x: check(api.cuMemHostGetDevicePointer_v2(ctypes.byref(x), host.addr, 0))).value
-    return BufferStorage(addr, status == cuda.CUDA_SUCCESS)
+    return BufferStorage(addr, host.addr)
   def _unmap(self, mapping:BufferStorage):
-    if mapping.meta: check(self.dev.api.cuMemHostUnregister(unwrap(mapping.host).addr))
+    if (pin:=CUDAAllocator._pins.pop(mapping.meta, (0, False)))[0] > 1: CUDAAllocator._pins[mapping.meta] = (pin[0] - 1, pin[1])
+    elif pin[1]: check(self.dev.api.cuMemHostUnregister(mapping.meta))
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 class CUDADevice(Compiled):
