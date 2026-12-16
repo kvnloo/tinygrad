@@ -202,6 +202,16 @@ class TestHCQ2Schedule(unittest.TestCase):
   def test_a_host_kernel_splits_the_batch(self):
     self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)
 
+  # a driver can block the host once a queue is full: a queue waiting on a queue submitted after it must not be long
+  def test_a_long_producer_is_submitted_before_its_short_consumer(self):
+    order = list(queues(self.batch(chain(self.x, 16).to("NULL:1"))))
+    self.assertLess(order.index(("NULL", "COMPUTE:0")), order.index(("NULL", "COPY:0")))
+
+  def test_a_long_consumer_is_submitted_after_its_short_producer(self):
+    y = Tensor.ones(4, device="NULL:1").contiguous().realize()
+    order = list(queues(self.batch(chain((y + 1).contiguous() + self.x.to("NULL:1"), 16))))
+    self.assertLess(order.index(("NULL", "COPY:0")), order.index(("NULL:1", "COMPUTE:0")))
+
   def test_batches_of_real_workloads_are_well_formed(self):
     t = Tensor.ones(6).contiguous().realize().shard(("NULL", "NULL:1", "NULL:2"), axis=0)
     self.scheduled((t + 1).sum(0).contiguous())

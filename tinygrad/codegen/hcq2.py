@@ -280,7 +280,10 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   def slot(dev:str, i:int) -> UOp: return slots[dev].shrink(((2 * i, 2 * i + 2),)) # not a slice: 10x the cost
   def signal(dev:str, queue:str) -> UOp: return slot(dev, queues[dev].index(queue))
   def stamps(dev:str, tag:int) -> tuple[int, ...]: return (st:=len(queues[dev]) + 1 + 2 * tag, st + 1) if profile else ()
-  def waits(on:dict[tuple[str, str], int]) -> list[UOp]: return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
+  waited:dict[tuple[str, str], dict[tuple[str, str], int]] = defaultdict(dict) # queue -> the queues it waits on -> where it first does
+  def waits(at:tuple[str, str], on:dict[tuple[str, str], int]) -> list[UOp]:
+    for q in on: waited[at].setdefault(q, len(lines[at]))
+    return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
 
   # another queue: wait for its latest dep
   call_waits = [{queue_of[t]: t for t in sorted(deps[tag]) if queue_of[t] != q} for tag, q in enumerate(queue_of)]
@@ -308,15 +311,21 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
       if any(queue_of[t] == q and t >= barrier for t in deps[tag]): # same queue: a barrier, unless one since the dep covers it
         barrier = tag
         lines[q].append(UOp(Ops.BARRIER))
-      if call_waits[tag]: lines[q] += waits(call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
+      if call_waits[tag]: lines[q] += waits(q, call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
       lines[q] += stamp[:1] + list(subs[tag].body.src) + stamp[1:]
       if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
-  for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
+  for dev in queues: lines[closers[dev]] += waits(closers[dev], close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
 
-  # the host submits the queues one after another, behind the previous run of this batch
+  # the host submits the queues one after another, behind the previous run of this batch. a driver can block the host once a queue is full,
+  # so a queue stuck on a wait for a queue not submitted yet deadlocks if the commands after the wait don't fit. submit the queue with the
+  # fewest such commands first: producers before the queues waiting on them, then the shortest. a cycle starts at its least stuck queue.
+  def stuck(q:tuple[str, str], done:list[tuple[str, str]]) -> int:
+    return max((len(lines[q]) - i for p, i in waited[q].items() if p != q and p not in done), default=0)
+  order:list[tuple[str, str]] = []
+  while len(order) < len(lines): order.append(min([q for q in lines if q not in order], key=lambda q: (stuck(q, order), len(lines[q]))))
   fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
   submits:list[UOp] = []
-  for q, cmds in lines.items(): submits.append(make_submit(*cmds, q=queue_param(*q), deps=(fence, *submits[-1:])))
+  for q in order: submits.append(make_submit(*lines[q], q=queue_param(*q), deps=(fence, *submits[-1:])))
   sink = UOp.sink(submits[-1], *announce(slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
 
   # per call metadata
