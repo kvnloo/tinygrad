@@ -10,7 +10,8 @@ from tinygrad.helpers import Target, Context, TC_CTA_SMEM, CP_ASYNC
 
 def cuda_renderer(arch:str) -> CUDARenderer:
   # render only, nvrtc is not needed to produce the source
-  with mock.patch("tinygrad.runtime.support.compiler_cuda.NVRTCCompiler"): return CUDARenderer(Target("CUDA", arch=arch))
+  with mock.patch("tinygrad.runtime.support.compiler_cuda.NVRTCCompiler", **{"return_value.compile_cached.return_value": b""}):
+    return CUDARenderer(Target("CUDA", arch=arch))
 
 def render_gemm(ren, M=1024, N=1024, K=1024, **ctx) -> str:
   a, b = Tensor.empty(M, K, dtype=dtypes.half), Tensor.empty(K, N, dtype=dtypes.half)
