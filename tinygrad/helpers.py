@@ -249,19 +249,12 @@ JIT = ContextVar("JIT", 1)
 WINO, CAPTURING, NO_COLOR = ContextVar("WINO", 0), ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
 TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 1), ContextVar("TC_MIN_GLOBALS", 0)
-# TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA (1: synchronous, 2: cp.async double buffer), CUDA sm_80+
+# TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA (1|2: cp.async double buffer, 3: O17 pipeline), CUDA sm_80+
 TC_CTA_SMEM = ContextVar("TC_CTA_SMEM", 0)
 TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
-TC_CTA_MIN_M = ContextVar("TC_CTA_MIN_M", -1)  # TC_CTA_SMEM skips GEMMs with an output dim below this; -1: 1024 on sm_89, else 0
-TC_CTA_KUP = ContextVar("TC_CTA_KUP", 1)  # TC_CTA_SMEM K upcast: 2 -> K tile 32 per barrier, 1 -> K tile 16
 TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM>=3): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
 TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM>=3): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
-TC_CTA_STAGES = ContextVar("TC_CTA_STAGES", 0)  # O17 (TC_CTA_SMEM>=3): cp.async pipeline stages (0 = auto power-of-2 in {4,2} within smem budget)
 TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM>=3): 2D Group-M L2 CTA swizzle width (0 = off)
-TC_CTA_TILE = ContextVar("TC_CTA_TILE", "")  # O17 (TC_CTA_SMEM>=3): optional explicit tile override e.g. "128x256_8w", "128x128_4w"
-TC_CTA_HOIST_LDM = ContextVar("TC_CTA_HOIST_LDM", 2)  # O17: 0 = inline, 1 = hoist all, 2 = staggered A prefetch + B hoist
-TC_CTA_KGROUP = ContextVar("TC_CTA_KGROUP", 4)  # O17: K-slice grouping (4=BK64 -> 2=BK32 -> 1=BK16; auto-fits within smem budget)
-CP_ASYNC = ContextVar("CP_ASYNC", 0)  # sm_80+ cp.async staging of tensor core loads: 1 = widening (paired 2-byte) loads only, 2 = all loads
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
@@ -665,5 +658,3 @@ class count:
     cur = self.n
     self.n += self.step
     return cur
-
-TC_CTA_SM89_NK = ContextVar("TC_CTA_SM89_NK", 3)  # sm_89: decline GEMMs with N >= this*K (up proj), and exempt K >= this*N from MIN_M; 0 off
