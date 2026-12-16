@@ -474,6 +474,41 @@ class CUDARenderer(CStyleLanguage):
     if any(dt == dtypes.bfloat16 for dt, _ in used_dtypes): prefix.append("#include <cuda_bf16.h>")
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
       or (count in (2,4,8,16) and dt in dtypes.fp8s)]
+    if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, str) and "__ldm_" in u.src[0].arg.code for u in uops):
+      prefix.append(r"""template <class T> __device__ __forceinline__ T __ldm_x4(const void* b, int off) {
+  T r; int *pk = (int *)(&r);
+  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(pk[0]), "=r"(pk[1]), "=r"(pk[2]), "=r"(pk[3]) : "r"(a));
+  return r;
+}
+template <class T> __device__ __forceinline__ T __ldm_x4_trans(const void* b, int off) {
+  T r; int *pk = (int *)(&r);
+  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+    : "=r"(pk[0]), "=r"(pk[1]), "=r"(pk[2]), "=r"(pk[3]) : "r"(a));
+  return r;
+}
+template <class T> __device__ __forceinline__ T __ldm_x2(const void* b, int off) {
+  T r; int *pk = (int *)(&r);
+  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+    : "=r"(pk[0]), "=r"(pk[1]) : "r"(a));
+  return r;
+}
+template <class T> __device__ __forceinline__ T __ldm_x2_trans(const void* b, int off) {
+  T r; int *pk = (int *)(&r);
+  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+    : "=r"(pk[0]), "=r"(pk[1]) : "r"(a));
+  return r;
+}
+template <class D, class S> __device__ __forceinline__ D __lo4(S v) {
+  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[0]; d[1] = s[1]; return r;
+}
+template <class D, class S> __device__ __forceinline__ D __hi4(S v) {
+  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[2]; d[1] = s[3]; return r;
+}""")
     dt_map_in = { dtypes.f32: "tf32", dtypes.f16: "f16", dtypes.bf16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2" }
     dt_map_out = { dtypes.f32: "f32", dtypes.f16: "f16" }
     for name, (N, M, K), dtype_in, dtype_out, upcast_sizes in wmma_args(uops):
