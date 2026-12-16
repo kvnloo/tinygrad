@@ -100,6 +100,8 @@ def exec_copy(ctx:ExecContext, call:UOp, ast:UOp) -> list[float|None]:
     for b in (dest, src): b.allocator.dev.synchronize()
     with cpu_profile(f"{src.device} -> {dest.device}", f"{src.device}:COPY"): dest.host[:] = src.host[:]
   elif dest._host_mv() is not None: src.allocator._copyout(dest.as_memoryview(allow_zero_copy=True), src._buf)
+  elif hasattr(dest.allocator, '_transfer') and type(dest.allocator) is type(src.allocator):
+    dest.allocator._transfer(dest._buf, src._buf, src.allocator.dev)
   else: dest.allocator._copyin(dest._buf, src.as_memoryview(allow_zero_copy=True))
   return []
 
