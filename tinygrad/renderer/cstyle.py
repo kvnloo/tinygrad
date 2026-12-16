@@ -427,6 +427,22 @@ f"""{dstr_out} __{name}({dstr_in} a, {dstr_in} b, {dstr_out} c){{
 
 _nms = list("xyzwabcdefghijkl") + [f'v{i}' for i in range(16, 32)]
 
+def _ldm_wrapper(n:int, trans:bool) -> str:
+  # __ldm_x{n}[_trans]: one ldmatrix.sync.aligned.m8n8.x{n}[.trans] from shared memory at b + off halfs into the n regs of a T
+  regs, outs = ", ".join(f"%{i}" for i in range(n)), ", ".join(f'"=r"(pk[{i}])' for i in range(n))
+  return (f"template <class T> __device__ __forceinline__ T __ldm_x{n}{'_trans' if trans else ''}(const void* b, int off) {{\n"
+          "  T r; int *pk = (int *)(&r);\n  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);\n"
+          f'  asm volatile("ldmatrix.sync.aligned.m8n8.x{n}{".trans" if trans else ""}.shared.b16 {{{regs}}}, [%{n}];\\n"\n'
+          f'    : {outs} : "r"(a));\n  return r;\n}}\n')
+
+# __lo4/__hi4: the low/high two 32-bit regs of a 4-reg fragment (an ldmatrix.x4 of two paired B operands)
+_LDM_HALVES = r"""template <class D, class S> __device__ __forceinline__ D __lo4(S v) {
+  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[0]; d[1] = s[1]; return r;
+}
+template <class D, class S> __device__ __forceinline__ D __hi4(S v) {
+  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[2]; d[1] = s[3]; return r;
+}"""
+
 class CUDARenderer(CStyleLanguage):
   global_max = (2147483647, 65535, 65535)
   local_max = (1024, 1024, 64)
@@ -490,40 +506,7 @@ class CUDARenderer(CStyleLanguage):
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
       or (count in (2,4,8,16) and dt in (*dtypes.fp8s, dtypes.int8, dtypes.uint8))]
     if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, str) and "__ldm_" in u.src[0].arg.code for u in uops):
-      prefix.append(r"""template <class T> __device__ __forceinline__ T __ldm_x4(const void* b, int off) {
-  T r; int *pk = (int *)(&r);
-  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-    : "=r"(pk[0]), "=r"(pk[1]), "=r"(pk[2]), "=r"(pk[3]) : "r"(a));
-  return r;
-}
-template <class T> __device__ __forceinline__ T __ldm_x4_trans(const void* b, int off) {
-  T r; int *pk = (int *)(&r);
-  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-    : "=r"(pk[0]), "=r"(pk[1]), "=r"(pk[2]), "=r"(pk[3]) : "r"(a));
-  return r;
-}
-template <class T> __device__ __forceinline__ T __ldm_x2(const void* b, int off) {
-  T r; int *pk = (int *)(&r);
-  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-    : "=r"(pk[0]), "=r"(pk[1]) : "r"(a));
-  return r;
-}
-template <class T> __device__ __forceinline__ T __ldm_x2_trans(const void* b, int off) {
-  T r; int *pk = (int *)(&r);
-  unsigned a = (unsigned)__cvta_generic_to_shared(b) + ((unsigned)off << 1);
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
-    : "=r"(pk[0]), "=r"(pk[1]) : "r"(a));
-  return r;
-}
-template <class D, class S> __device__ __forceinline__ D __lo4(S v) {
-  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[0]; d[1] = s[1]; return r;
-}
-template <class D, class S> __device__ __forceinline__ D __hi4(S v) {
-  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[2]; d[1] = s[3]; return r;
-}""")
+      prefix.append("".join(_ldm_wrapper(n, trans) for n in (4, 2) for trans in (False, True)) + _LDM_HALVES)
     dt_map_in = { dtypes.f32: "tf32", dtypes.f16: "f16", dtypes.bf16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2" }
     dt_map_out = { dtypes.f32: "f32", dtypes.f16: "f16" }
     for name, (N, M, K), dtype_in, dtype_out, upcast_sizes in wmma_args(uops):
