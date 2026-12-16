@@ -84,3 +84,52 @@ class TestCTASmemComposed(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+def rms_norm(x:Tensor, g:Tensor) -> Tensor:
+  return (x.float() * (x.float().square().mean(-1, keepdim=True) + 1e-5).rsqrt()).cast(x.dtype) * g
+
+def gemm_kernels(out:Tensor, ren, **ctx) -> tuple[int, str]:
+  # schedule under ctx (the prepare rule reads it), return the kernel count and the source of the last (GEMM) kernel
+  to_program_cache.clear()
+  with Context(**ctx), mock.patch("tinygrad.codegen.prepare.cta_smem_supported", return_value=True):
+    asts = [k.src[0] for k in out.schedule_linear().src if k.src and k.src[0].op is Ops.SINK]
+    return len(asts), next(s.arg for s in to_program(asts[-1], ren).src if s.op is Ops.SOURCE)
+
+class TestCTASmemNormOperand(unittest.TestCase):
+  # TC_CTA_GUARD=6 realizes a fused RMSNorm operand before the projection so the GEMM is the standalone one (ldmatrix fragments)
+  def setUp(self):
+    self.ren = cuda_renderer("sm_80")
+    self.x, self.g = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, dtype=dtypes.half)
+    self.w = Tensor.empty(1024, 2048, dtype=dtypes.half)
+
+  def test_guard5_fuses_the_norm(self):
+    # the norm scale is applied per fragment element: the activation fragments are built from scalar loads, not ldmatrix
+    n, src = gemm_kernels(rms_norm(self.x, self.g) @ self.w, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
+    self.assertEqual(n, 2)
+    self.assertFalse("__ldm_x4<half8>(buf1" in src, "activation fragments should not use ldmatrix")
+
+  def test_guard6_gemm_matches_standalone(self):
+    n, src = gemm_kernels(rms_norm(self.x, self.g) @ self.w, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)
+    self.assertEqual(n, 3)
+    self.assertTrue("__ldm_x4<half8>(buf1" in src, "activation fragments should use ldmatrix")
+    plain = Tensor.empty(1024, 1024, dtype=dtypes.half)
+    self.assertTrue(src == gemm_kernels(plain @ self.w, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)[1], "GEMM differs from the standalone one")
+
+  def test_guard6_siblings_share_one_norm(self):
+    h, wu = rms_norm(self.x, self.g), Tensor.empty(1024, 2048, dtype=dtypes.half)
+    n5, _ = gemm_kernels((h @ self.w).silu() * (h @ wu), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
+    n6, _ = gemm_kernels((h @ self.w).silu() * (h @ wu), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)
+    self.assertEqual(n6, n5 + 1)
+
+  def test_guard6_needs_cta_smem(self):
+    # each call schedules a graph on fresh buffers: equal graphs are one UOp, and a scheduled one does not schedule again
+    y5, y6 = (rms_norm(Tensor.empty(1024, 1024, dtype=dtypes.half), self.g) @ self.w for _ in range(2))
+    self.assertEqual(gemm_kernels(y6, self.ren, TC_CTA_SMEM=0, TC_CTA_GUARD=6), gemm_kernels(y5, self.ren, TC_CTA_SMEM=0, TC_CTA_GUARD=5))
+
+  def test_guard6_keeps_swiglu_down_projection(self):
+    # silu(gate) * up has no broadcast row reduce: the down projection reads it as before
+    def swiglu_down():
+      a, b = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, 1024, dtype=dtypes.half)
+      return ((a @ self.w).silu() * (b @ self.w)) @ Tensor.empty(2048, 1024, dtype=dtypes.half)
+    y5, y6 = swiglu_down(), swiglu_down()
+    self.assertEqual(gemm_kernels(y6, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)[0], gemm_kernels(y5, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)[0])
