@@ -1,7 +1,7 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
-from tinygrad.helpers import W3A, MV_MAX_BATCH, MV_REUSE
+from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
@@ -522,7 +522,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   return prg
 
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
-to_program_config = (W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
+to_program_config = (GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL,
+                     ALLOW_TF32,
                      DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
