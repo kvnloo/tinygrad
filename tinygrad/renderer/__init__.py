@@ -127,6 +127,11 @@ class Renderer:
   def __reduce__(self): return self.__class__, (self.target,)
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
   def asm(self, prg:UOp, lin:UOp) -> bytes: raise NotImplementedError("needs an assembler")
+  def vector_widths(self, dt:DType) -> tuple[int, ...]:
+    # element counts, widest first, that memory_coalescing may fold contiguous loads and stores of dt into
+    if dt in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and self.supports_float4:
+      return (8,4,2) if dt == dtypes.half and getenv("ALLOW_HALF8") else (4,2)
+    return ()
   def supported_dtypes(self) -> set[DType]:
     # double can't be bitcast to anything without long support
     return set(dtypes.all) - ({dtypes.double} if dtypes.long in EMULATED_DTYPES.tolist(dtypes) else set())

@@ -1,7 +1,7 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
-from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
-from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
+from tinygrad.helpers import W3A, MV_MAX_BATCH, MV_REUSE, getenv, DEBUG, prod, dedup, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
+from tinygrad.uop.ops import Ops, GroupOp, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
@@ -57,9 +57,11 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         if unit_stride_axes_mul_4 and (axis:=unit_stride_axes_mul_4[0]) in k.upcastable_dims(reduce=None):
           k.apply_opt(Opt(OptOps.SPLIT, axis, (4, AxisType.UPCAST)))
 
+  # matvec: stream the matrix once at full memory bandwidth, the expression between the loads and the reduce can be anything elementwise
+  if W3A and (mv:=matvec(k)) is not None: return mv
   # should use matvec - TODO: adjust/tune based on the wide vs tall/large vs small mat
   MV_BLOCKSIZE, MV_THREADS_PER_ROW, MV_ROWS_PER_THREAD = getenv("MV_BLOCKSIZE", 4), getenv("MV_THREADS_PER_ROW", 8), getenv("MV_ROWS_PER_THREAD", 4)
-  if k.ren.has_local and getenv("MV",1) != 0 and (MV_BLOCKSIZE > 1 or MV_THREADS_PER_ROW > 1 or MV_ROWS_PER_THREAD > 1) and  \
+  if not W3A and k.ren.has_local and getenv("MV",1) != 0 and (MV_BLOCKSIZE > 1 or MV_THREADS_PER_ROW > 1 or MV_ROWS_PER_THREAD > 1) and  \
     k.reduceop is not None and k.reduceop.arg[0] is Ops.ADD and len(k.full_shape) >= 2 and k.ren.has_shared and \
     (mulop:=k.reduceop.src[0]).op is Ops.MUL and mulop.src[0].op is Ops.INDEX and mulop.src[1].op is Ops.INDEX:
     idx0, idx1 = mulop.src[0].src[1].get_idx(), mulop.src[1].src[1].get_idx()
@@ -181,4 +183,89 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       for rng, local_sz in sorted(to_local[:3], key=lambda x: k.rngs.index(x[0])):
         k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (local_sz, AxisType.LOCAL)))
 
+  return k
+
+def _mv_batch_ok(rows:int) -> bool:
+  return rows <= (MV_REUSE.value if MV_MAX_BATCH.value == -1 else MV_MAX_BATCH.value)
+
+def matvec(k:Scheduler) -> Scheduler|None:
+  """ y[n] = sum_k f(W[n,k], x[k]) for any elementwise f (casts, bitcasts, dequantization bit math), so fp32/fp16/bf16/mixed/int8/GGUF weights match.
+  Each warp reads one contiguous run of the matrix: every thread loads a vector of MV_VEC_BYTES along the matrix's unit-stride reduce axis, 32 lanes
+  along that reduce, MV_CTA_THREADS-thread blocks along the rows, and extra warps along the reduce (an in-block group reduce) when there are too few
+  rows to keep MV_MIN_THREADS threads loading. Reduce or output axes that the matrix doesn't use (a Q4_0 nibble, batch rows) are upcast to reuse
+  its loads. When every row rereads more vector bytes than matrix bytes (fp32 x against int8 weights) and the matrix loads are already full
+  width, a thread takes up to MV_ROWS_PER_THREAD rows so the vector is loaded once for all of them; narrow matrix loads (GGUF blocks) unroll
+  the next blocks of the matrix instead, since extra rows there cost more parallelism than they save.
+  Returns None if the kernel isn't a matvec. """
+  if not (k.ren.has_local and k.ren.has_shared and getenv("MV", 1)) or len(k.reduceops) != 1 or k.reduceop is None: return None
+  if k.reduceop.arg[0] is not Ops.ADD or not all(isinstance(s, int) for s in k.full_shape): return None
+  red, rngs = k.reduce_ranges, k.rngs
+  # the reduced expression must be elementwise over loads
+  expr = k.reduceop.src[0].toposort(gate=lambda u: u.op is not Ops.INDEX)
+  if any(u.op not in GroupOp.Elementwise|{Ops.CONST, Ops.RANGE} for u in expr): return None
+  loads = dedup(s for u in expr for s in u.src if s.op is Ops.INDEX)
+  if any(r not in rngs for u in loads for r in u.ranges): return None
+  # the matrix is the biggest load that uses both output and reduce ranges
+  if not (mats:=[u for u in loads if any(r in red for r in u.ranges) and any(r not in red for r in u.ranges)]): return None
+  mat = max(mats, key=lambda u: (prod(r.vmax+1 for r in u.ranges)*u.dtype.itemsize, -loads.index(u)))
+  terms = list((idx:=mat.src[1].get_idx()).split_uop(Ops.ADD))
+  if (ku:=next((t for t in terms if t.op is Ops.RANGE and t in red), None)) is None: return None
+  red_sz, out_sz = prod(r.vmax+1 for r in red), prod(r.vmax+1 for r in mat.ranges if r not in red)
+  # bytes one matrix row reads from the matrix (every load indexed by its rows) and from the vector (every other load)
+  rows_of = [r for r in mat.ranges if r not in red]
+  def row_bytes(u:UOp) -> int: return prod(r.vmax+1 for r in u.ranges if r not in rows_of)*u.dtype.itemsize
+  vec_row = sum(row_bytes(u) for u in loads if not any(r in rows_of for r in u.ranges))
+  mat_row = sum(row_bytes(u) for u in loads if any(r in rows_of for r in u.ranges))
+  if red_sz < getenv("MV_MIN_REDUCE", 256) or out_sz*red_sz < getenv("MV_MIN_ELEMS", 1<<16): return None
+  # a matvec has (almost) no output axes the matrix doesn't index: with M rows of activations (prefill, M > MV_MAX_BATCH) this is a
+  # GEMM whose matrix reuse belongs to tensor cores / the tiled upcast+local path below, and matvec would restream the matrix M times
+  if not _mv_batch_ok(prod(r.vmax+1 for r in rngs if r not in red and r not in mat.ranges)): return None
+
+  # vector width: the widest vector the renderer loads that divides the axis and keeps every load aligned
+  vec_bytes, lanes, cta = getenv("MV_VEC_BYTES", 16), getenv("MV_THREADS_PER_ROW", 32), getenv("MV_CTA_THREADS", 128)
+  if min(vec_bytes, lanes, cta) <= 0: return None
+  widths = [v for v in k.ren.vector_widths(mat.dtype) if v*mat.dtype.itemsize <= vec_bytes]
+  vec = next((v for v in widths if (ku.vmax+1)%v == 0 and all(t is ku or t.divides(v) is not None for t in terms)), 1)
+  # the matrix's other reduce axes by stride (the next contiguous run first), then any other reduce axis
+  def stride(r:UOp) -> int: return next((int(t.src[1].arg) for t in terms if t.op is Ops.MUL and t.src[0] is r and t.src[1].op is Ops.CONST), 1<<62)
+  mat_red = sorted([r for r in red if r is not ku and r in idx.ranges], key=lambda r: (stride(r), r.arg))
+  out_axes = sorted([r for r in mat.ranges if r not in red], key=lambda r: (stride(r), r.arg))
+  if DEBUG >= 3: print(f"MATVEC: {k.full_shape=} {mat.dtype=} {vec=} ku={ku.render()} {red_sz=} {out_sz=} {vec_row=} {mat_row=}")
+
+  k = k.copy()
+  def split(rng:UOp, amt:int, typ:AxisType) -> UOp:
+    # returns the remaining part of rng, the new range is the inner one
+    return k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (amt, typ)))[0]
+  def pow2_div(sz:int, cap:int) -> int: return next(d for d in (1<<i for i in range(cap.bit_length()-1, -1, -1)) if sz%d == 0)
+  try:
+    if vec > 1: ku = split(ku, vec, AxisType.UPCAST)
+    # reuse the matrix loads across the axes it doesn't index
+    reuse = 1
+    for r in [r for r in rngs if r not in mat.ranges]:
+      if (reuse:=reuse*(r.vmax+1)) > MV_REUSE.value: break
+      k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(r), (0, AxisType.UPCAST)))
+    def locals_along_reduce(chain:list[UOp], n:int) -> int:
+      for i,r in enumerate(chain):
+        if n > 1 and (d:=pow2_div(int(r.vmax+1), n)) > 1: chain[i], n = split(r, d, AxisType.LOCAL), n//d
+      return n
+    # lanes along the reduce, contiguous vectors first, then the next blocks of the matrix
+    chain = [ku]+mat_red
+    thr = lanes//locals_along_reduce(chain, lanes)
+    # rows per thread, only for full width matrix loads: enough that the vector bytes loaded per row don't exceed its matrix bytes
+    full = vec*mat.dtype.itemsize >= getenv("MV_LOAD_BYTES", 16)
+    rows = pow2_div(out_axes[0].vmax+1, min(getenv("MV_ROWS_PER_THREAD", 4), max(1, -(-vec_row//max(1, mat_row))))) if full else 1
+    # narrow vectors (GGUF blocks are only 2 byte aligned) keep too few bytes in flight per thread: unroll the next blocks of the matrix
+    for i,r in enumerate(chain):
+      if (n:=getenv("MV_LOAD_BYTES", 16)//(vec*mat.dtype.itemsize*rows)) > 1 and (d:=pow2_div(int(r.vmax+1), n)) > 1:
+        chain[i] = split(r, d, AxisType.UPCAST)
+        break
+    n_ax = out_axes[0]
+    if rows > 1: n_ax = split(n_ax, rows, AxisType.UPCAST)
+    # warps along the reduce until enough threads are loading: 1024 rows of a long reduce would otherwise leave most SMs idle
+    kwarps = 1
+    while (out_sz//rows)*thr*kwarps < getenv("MV_MIN_THREADS", 1<<17) and thr*kwarps*2 <= cta: kwarps *= 2
+    thr *= kwarps//locals_along_reduce(chain, kwarps)
+    # warps along the rows fill the block
+    if (d:=pow2_div(n_ax.vmax+1, max(1, cta//thr))) > 1: split(n_ax, d, AxisType.LOCAL)
+  except KernelOptError: return None
   return k

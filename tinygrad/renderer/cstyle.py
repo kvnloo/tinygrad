@@ -3,6 +3,7 @@ import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
+from tinygrad.helpers import W3A
 from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
@@ -389,7 +390,9 @@ class MetalRenderer(CStyleLanguage):
   packed_args = True
   # uint3 used for gid/lid - TODO: this should probably be `ushort3 lid [[thread_position_in_threadgroup]]`
   extra_args = ['uint3 gid [[threadgroup_position_in_grid]]', 'uint3 lid [[thread_position_in_threadgroup]]']
-  type_map = {**CStyleLanguage.type_map, dtypes.u32: "uint", dtypes.bf16: "bfloat"}
+  type_map = {**CStyleLanguage.type_map, dtypes.u32: "uint", dtypes.bf16: "bfloat", dtypes.int8: "char", dtypes.uint8: "uchar"}
+  # char2/char4/uchar2/uchar4 are native: byte matrices (int8, GGUF blocks) load more than a byte per lane
+  def vector_widths(self, dt:DType) -> tuple[int, ...]: return (4,2) if W3A and dt in (dtypes.int8, dtypes.uint8) else super().vector_widths(dt)
 
   # precise::sin
   code_for_op = {**CStyleLanguage.code_for_op, Ops.SIN: lambda x,dtype: f"precise::sin({x})"}
@@ -462,10 +465,19 @@ class CUDARenderer(CStyleLanguage):
      if x.addrspace not in (AddrSpace.GLOBAL, AddrSpace.LOCAL) else None),
   ]) + base_rewrite
 
+  # 16 bytes is one LDG.128, half2, nv_bfloat162 and float/int/uint vectors are native, the others get a struct from render_vector_prefix
+  def vector_widths(self, dt:DType) -> tuple[int, ...]:
+    if W3A and dt in (dtypes.half, dtypes.bfloat16, dtypes.int8, dtypes.uint8):
+      return tuple(w for w in (16,8,4,2) if w*dt.itemsize <= 16)
+    return super().vector_widths(dt)
+
   def render_vector_prefix(self, dt:DType, count:int) -> str:
     vec, scal = self._render_dtype(dt, count, AddrSpace.REG), self.render_dtype(dt)
     elems, header = ', '.join(_nms[:count]), ', '.join([f"{scal} {x}" for x in _nms[:count]])
-    return f"struct __align__({dt.itemsize * count}) {vec} {{ {scal} {elems}; }}; " \
+    # wider than gep_arr_threshold, lanes are accessed by index
+    cases = " ".join(f"case {i}: return {name};" for i,name in enumerate(_nms[:count]))
+    sub = f" __device__ {scal} operator[](int i) const {{ switch(i) {{ {cases} }} return x; }}" if count > self.gep_arr_threshold else ""
+    return f"struct __align__({dt.itemsize * count}) {vec} {{ {scal} {elems};{sub} }}; " \
            f"__device__ {vec} make_{vec}({header}) {{ {vec} r={{{elems}}}; return r; }}"
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None):
@@ -476,7 +488,7 @@ class CUDARenderer(CStyleLanguage):
     if any(dt == dtypes.half for dt, _ in used_dtypes): prefix.append("#include <cuda_fp16.h>")
     if any(dt == dtypes.bfloat16 for dt, _ in used_dtypes): prefix.append("#include <cuda_bf16.h>")
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
-      or (count in (2,4,8,16) and dt in dtypes.fp8s)]
+      or (count in (2,4,8,16) and dt in (*dtypes.fp8s, dtypes.int8, dtypes.uint8))]
     dt_map_in = { dtypes.f32: "tf32", dtypes.f16: "f16", dtypes.bf16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2" }
     dt_map_out = { dtypes.f32: "f32", dtypes.f16: "f16" }
     for name, (N, M, K), dtype_in, dtype_out, upcast_sizes in wmma_args(uops):
