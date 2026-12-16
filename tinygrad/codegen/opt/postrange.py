@@ -4,7 +4,8 @@ from dataclasses import replace
 from typing import cast
 from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, get_single_element, ALLOW_TF32, count, Context
+from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, ALLOW_TF32, count, Context
+from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
@@ -162,7 +163,16 @@ class Scheduler:
 
   def _apply_tc_opt(self, use_tensor_cores:int, axis:int, tc_select:int, opt_level:int) -> None|list[UOp]:
     if not (reduceops := self.reduceops): raise KernelOptError("no reduce ops for TensorCore")
-    reduceop = reduceops[0]
+    reduceop, unmerged = reduceops[0], self.ast
+    # TC_CTA_SMEM with TC_CTA_GUARD >= 5: two ADD REDUCEs over the same output ranges and an equal K extent (SwiGLU gate*up) share one
+    # K loop, so the tensor core below covers both instead of leaving the second one a scalar K loop
+    if TC_CTA_SMEM and TC_CTA_GUARD.value >= 5 and len(reduceops) == 2 and all(r.arg[0] is Ops.ADD and len(r.src) == 2 for r in reduceops):
+      r0, r1 = reduceops
+      k0, k1 = r0.src[1], r1.src[1]
+      if k0 is not k1 and set(r0.ranges) == set(r1.ranges) and k0.op is k1.op is Ops.RANGE and k0.src[0].op is k1.src[0].op is Ops.CONST \
+         and k0.src[0].arg == k1.src[0].arg and k0 not in r1.src[0].ranges and k1 not in r0.src[0].ranges:
+        self.ast = self.ast.substitute({k1: k0}, name="tc sibling reduce k")
+        reduceop = (reduceops := self.reduceops)[0]
     if reduceop.arg[0] is Ops.ADD:
       mul = reduceop.src[0] if reduceop.src[0].op is not Ops.CAST else reduceop.src[0].src[0]
       if mul.op is not Ops.MUL: return None
@@ -203,7 +213,25 @@ class Scheduler:
             continue
 
           if use_tensor_cores != 2:
-            reduceop = get_single_element([x for x in self.reduceops if axes[2] in x.src[1:]])
+            sib = [x for x in self.reduceops if axes[2] in x.src[1:]]
+            if not sib: raise ValueError("no reduce over the tensor core K axis")
+            if len(sib) > 1:
+              # sibling REDUCEs (see above): each one needs a MUL whose operands span the same ranges as the first one's, in the same order
+              def oprs(r:UOp) -> tuple|None:
+                m = r.src[0].src[0] if r.src[0].op is Ops.CAST else r.src[0]
+                if m.op is not Ops.MUL: return None
+                return tuple(frozenset(x.ranges) for x in m.src)
+              if len(sib) != 2 or None in (o:=[oprs(x) for x in sib]) or o[0] != o[1]:
+                self.ast = ast
+                raise KernelOptError("sibling reduces are not the same tensor core shape")
+            new_tc = {}
+            for reduceop in sib: new_tc[reduceop] = self._tc_uop(reduceop, tc, ne)
+            self.ast = self.ast.substitute(new_tc)
+          return axes
+    self.ast = unmerged
+    return None
+
+  def _tc_uop(self, reduceop:UOp, tc, ne:dict) -> UOp:
             gate, mul = (r0.src[0], r0.src[1]) if (r0:=reduceop.src[0]).op is Ops.WHERE else (None, r0)
             if mul.op is Ops.CAST: mul = mul.src[0]
             ins = mul.src if gate is None else tuple(gate.where(x, UOp.const(0, x.dtype)) for x in mul.src)
@@ -224,9 +252,7 @@ class Scheduler:
             # preserve extra reduces
             reduce_ranges = [x for x in reduceop.src[1:] if x not in [ne[c] for c in ne if c[0] == "k"]]
             if len(reduce_ranges): tc_uop = UOp(Ops.REDUCE, src=(tc_uop,)+tuple(reduce_ranges), arg=(Ops.ADD, 0))
-            self.ast = self.ast.substitute({reduceop: tc_uop})
-          return axes
-    return None
+            return tc_uop
 
   # helpers for hand_coded_optimizations
   @property

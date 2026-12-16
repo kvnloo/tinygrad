@@ -239,6 +239,7 @@ def apply_cta_smem(sink:UOp, ren) -> UOp:
   try:
     try: import numpy as np
     except ImportError as e: raise _Skip("numpy is not installed") from e
+    if TC_CTA_SMEM.value < 3: return _apply_o16(sink, ren, TC_CTA_SMEM.value)
     return _apply(sink, ren, TC_CTA_SMEM.value)
   except _Skip as e:
     LAST.clear()
@@ -302,6 +303,8 @@ def _apply(sink:UOp, ren, mode:int) -> UOp:
       parts = [(_eval(ld.src[0].src[1], env, memo)[..., None] + np.arange(n, dtype=np.int64)).ravel() for ld, n in lds]
       return np.unique(np.concatenate(parts))
     f0 = footprint(pts[0])
+    # A fused norm vector stays global. It is too small to partition across all threads.
+    if len(f0) * isz <= SMALL_BYTES: continue
     if (bx:=_box(f0)) is None: raise _Skip(f"{p.arg.slot}: footprint is not a dense 2D box")
     b0, H0, W0, R = bx
     coef = []
@@ -315,6 +318,7 @@ def _apply(sink:UOp, ren, mode:int) -> UOp:
     if chunks % T: raise _Skip(f"{p.arg.slot}: {chunks} 16-byte chunks do not split over {T} threads")
     base_plans.append((p, lds, b0, H0, W0, R, coef, vec))
 
+  if len(base_plans) != 2: raise _Skip("mode 3 requires two staged operands")
   raw_plans: list[tuple[Any, ...]]
   if mode == 1:
     KG, S = 1, 1
@@ -638,3 +642,187 @@ def _apply(sink:UOp, ren, mode:int) -> UOp:
   # the index math above was simplified with bare weakint consts: commit them like the rest of the kernel
   sink = graph_rewrite(sink, pm_lower_divmod, name="cta smem divmod")
   return graph_rewrite(sink, pm_cast_const, name="cta smem cast consts", walk=True)
+
+# O16B supports disjoint and split K nests and leaves small norm operands global.
+SMALL_BYTES = 512
+def _apply_o16(sink:UOp, ren, mode:int) -> UOp:
+  topo = list(sink.toposort())
+  wmmas = [u for u in topo if u.op is Ops.WMMA]
+  rngs = [u for u in topo if u.op is Ops.RANGE]
+  if not wmmas: raise _Skip("no WMMA")
+  # K-loop nests: the loops each WMMA runs in, outermost first (a split K axis orders by its RANGE arg)
+  nests: list[tuple[UOp, ...]] = []
+  for w in wmmas:
+    if (wn:=tuple(sorted([x for x in w.ranges if x.op is Ops.RANGE], key=lambda x: x.arg))) not in nests: nests.append(wn)
+  flat = [x for nest in nests for x in nest]
+  if not all(nests) or len(flat) != len(set(flat)) or set(flat) != set(rngs): raise _Skip("loops are not disjoint WMMA K-loop nests")
+  if any(len(nest) > 2 for nest in nests): raise _Skip("K-loop nest deeper than 2")
+  for x in rngs:
+    if x.src[0].op is Ops.AFTER: raise _Skip("loop already pipelined")
+  specials = [u for u in topo if u.op is Ops.SPECIAL]
+  lsp = sorted([u for u in specials if str(u.arg).startswith("l")], key=lambda u: str(u.arg))
+  gsp = sorted([u for u in specials if str(u.arg).startswith("g")], key=lambda u: str(u.arg))
+  if len(lsp) + len(gsp) != len(specials): raise _Skip("unknown special")
+  lsz, gsz = [_cint(s.src[0], "symbolic launch dims") for s in lsp], [_cint(s.src[0], "symbolic launch dims") for s in gsp]
+  T = prod(lsz)
+  # every thread id combination, flattened (lsp[0] fastest, matching tid below)
+  grids = np.meshgrid(*[np.arange(n, dtype=np.int64) for n in lsz[::-1]], indexing="ij")[::-1] if lsz else []
+  lenv = {s: g.ravel() for s, g in zip(lsp, grids)}
+  tid, stride = _sconst(0), 1
+  for s, n in zip(lsp, lsz): tid, stride = tid + (s if stride == 1 else s * _sconst(stride)), stride * n
+
+  plans_all: list = []
+  unstaged: list[int] = []
+  repl: dict[UOp, UOp] = {}
+  rsub: dict[UOp, UOp] = {}
+  used = sum(u.dtype.itemsize * int(_cval(u.src[0]) or 0) for u in topo if u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL)
+  st = {"budget": ren.shared_max - used, "slot": max([u.arg.slot for u in topo if u.op is Ops.BUFFER], default=0) + 1}
+  for ks in nests:
+    plans = _stage_nest(topo, [w for w in wmmas if tuple(sorted([x for x in w.ranges if x.op is Ops.RANGE], key=lambda x: x.arg)) == ks],
+                        ks, gsp, gsz, lenv, tid, T, mode, st, repl, rsub, unstaged)
+    plans_all += plans
+  sink = sink.substitute(repl, name="cta smem loads")
+  if mode >= 2:
+    sink = sink.substitute(rsub, name="cta smem prologue")
+    outer = set(rsub.values())
+    ends = [u for u in sink.toposort() if u.op is Ops.END and any(x in outer for x in u.src[1:])]
+    sink = sink.replace(src=sink.src + (UOp.native(_WAIT.format(n=0), fmt=True).call(*ends),))
+  LAST.clear()
+  LAST.update(engaged=True, reason="", mode=mode, threads=T, nests=[len(nest) for nest in nests], unstaged=unstaged,
+              tiles=[dict(slot=p.arg.slot, H=H, W=W, R=R, coef=coef) for p, _, _, H, W, R, coef, *_ in plans_all])
+  if DEBUG >= 3: print(f"cta_smem: mode {mode}, {T} threads, tiles {LAST['tiles']}")
+  # the index math above was simplified with bare weakint consts: commit them like the rest of the kernel
+  sink = graph_rewrite(sink, pm_lower_divmod, name="cta smem divmod")
+  return graph_rewrite(sink, pm_cast_const, name="cta smem cast consts", walk=True)
+
+def _stage_nest(topo, wmmas, ks, gsp, gsz, lenv, tid, T, mode, st, repl, rsub, unstaged) -> list:
+  r = ks[-1]  # the innermost loop steps the K tile
+  Ks = [_cint(x.src[0], "symbolic K loop") for x in ks]
+  if prod(Ks) < 2: raise _Skip("trivial K loop")
+  feeding: set[UOp] = set()
+  for w in wmmas: feeding |= set(w.backward_slice)
+  # global loads inside the loop that feed the WMMAs, grouped by buffer
+  groups: dict[UOp, list[tuple[UOp, int]]] = {}
+  for u in topo:
+    if u.op is not Ops.LOAD or u not in feeding or r not in u.ranges: continue
+    ix = u.src[0]
+    if ix.op not in (Ops.INDEX, Ops.SHRINK) or ix.src[0].op is not Ops.PARAM or ix.src[0].addrspace is not AddrSpace.GLOBAL: continue
+    if len(u.src) != 1 or (ix.op is Ops.INDEX and len(ix.src) != 2): raise _Skip("gated (padded) tensor core load")
+    lanes = 1 if ix.op is Ops.INDEX else _cint(ix.src[2], "symbolic vector width")
+    groups.setdefault(ix.src[0], []).append((u, lanes))
+  if not groups: raise _Skip("no global loads in the reduce loop")
+
+  # sample points for the translation check: origin, each variable at 1 and at max, and a few seeded random points
+  var = gsp + list(ks)
+  vmax = [n - 1 for n in gsz] + [n - 1 for n in Ks]
+  pts = [tuple(0 for _ in var)]
+  for i, m in enumerate(vmax):
+    if m >= 1: pts += [tuple(1 if j == i else 0 for j in range(len(var))), tuple(m if j == i else 0 for j in range(len(var)))]
+  pts.append(tuple(vmax))
+  rng = np.random.default_rng(13)
+  pts += [tuple(int(rng.integers(0, m + 1)) for m in vmax) for _ in range(6)]
+
+  plans = []
+  for p, lds in groups.items():
+    isz = p.dtype.itemsize
+    vec, pad = VEC_BYTES // isz, PAD_BYTES // isz
+    def footprint(pt, lds=lds):
+      env = {**lenv, **{v: np.asarray(x, dtype=np.int64) for v, x in zip(var, pt)}}
+      memo: dict = {}
+      parts = [(_eval(ld.src[0].src[1], env, memo)[..., None] + np.arange(n, dtype=np.int64)).ravel() for ld, n in lds]
+      return np.unique(np.concatenate(parts))
+    f0 = footprint(pts[0])
+    try:
+      if (bx:=_box(f0)) is None: raise _Skip(f"{p.arg.slot}: footprint is not a dense 2D box")
+      b0, H, W, R = bx
+      coef = []
+      for i in range(len(var)):
+        coef.append(0 if vmax[i] < 1 else int(footprint(tuple(1 if j == i else 0 for j in range(len(var))))[0]) - b0)
+      for pt in pts[1:]:
+        shift = sum(c * x for c, x in zip(coef, pt))
+        if not np.array_equal(footprint(pt), f0 + shift): raise _Skip(f"{p.arg.slot}: footprint is not a translation in the block ids / k")
+      if W % vec or R % vec or b0 % vec or any(c % vec for c in coef): raise _Skip(f"{p.arg.slot}: tile not {VEC_BYTES}-byte aligned")
+      chunks = H * W // vec
+      if chunks % T: raise _Skip(f"{p.arg.slot}: {chunks} 16-byte chunks do not split over {T} threads")
+      stage = H * (W + pad)
+      nbytes = stage * isz * (2 if mode >= 2 else 1)
+      if nbytes > st["budget"]: raise _Skip(f"{p.arg.slot}: shared memory {nbytes} B over budget {st['budget']} B")
+    except _Skip:
+      if len(f0) * isz > SMALL_BYTES: raise
+      unstaged.append(p.arg.slot)
+      continue
+    st["budget"] -= nbytes
+    plans.append((p, lds, b0, H, W, R, coef, vec, pad, stage))
+  if not plans: raise _Skip("no operand to stage")
+
+  zero = {v: _sconst(0) for v in var}
+  one = _sconst(1)
+  # the next K tile (clamped at the last step: that copy goes to the idle stage and is waited for after the loop)
+  if len(ks) == 1: knext = [(r < _sconst(Ks[0] - 1)).where(r + one, r)]
+  else:
+    o, i = ks
+    more = i < _sconst(Ks[1] - 1)
+    knext = [more.where(o, (o < _sconst(Ks[0] - 1)).where(o + one, o)), more.where(i + one, _sconst(0))]
+  step = r if len(ks) == 1 else ks[0] * _sconst(Ks[1]) + ks[1]
+  # per buffer: smem BUFFER, copy list [(global offset fn of k, smem offset)], and the replacement offsets of the loads
+  bufs = []
+  ng = len(gsp)
+  for p, lds, b0, H, W, R, coef, vec, pad, stage in plans:
+    buf = UOp(Ops.BUFFER, src=(UOp.const(stage * (2 if mode >= 2 else 1), dtypes.weakint),),
+              arg=ParamArg(st["slot"], p.dtype, addrspace=AddrSpace.LOCAL))
+    st["slot"] += 1
+    gbase_g = _sconst(b0)
+    for v, c in zip(gsp, coef[:ng]):
+      if c: gbase_g = gbase_g + v * _sconst(c)
+    wv = W // vec
+    copies = []
+    for j in range(H * W // vec // T):
+      ch = tid + _sconst(j * T) if j else tid
+      row, cv = (ch // _sconst(wv), ch % _sconst(wv)) if H > 1 else (_sconst(0), ch)
+      goff = _simp(row * _sconst(R) + cv * _sconst(vec)) if H > 1 else _simp(cv * _sconst(vec))
+      soff = _simp(row * _sconst(W + pad) + cv * _sconst(vec)) if H > 1 else _simp(cv * _sconst(vec))
+      copies.append((goff, soff))
+    def gaddr(kv:list[UOp], goff:UOp, gbase_g=gbase_g, ck=coef[ng:]) -> UOp:
+      ret = gbase_g
+      for x, c in zip(kv, ck):
+        if c: ret = ret + x * _sconst(c)
+      return ret + goff
+    repl_off = []
+    for ld, n in lds:
+      s = ld.src[0].src[1].substitute(zero) - _sconst(b0)
+      repl_off.append((ld, n, _simp((s // _sconst(R)) * _sconst(W + pad) + s % _sconst(R)) if H > 1 else _simp(s)))
+    bufs.append((p, buf, vec, stage, copies, gaddr, repl_off))
+
+  def vshrink(base:UOp, off:UOp, n:int) -> UOp: return UOp(Ops.SHRINK, src=(base, off, UOp.const(n, dtypes.weakint).cast(dtypes.int32)))
+  if mode >= 2:
+    # cp.async double buffer: prologue copies tile 0 into stage 0. each step: wait(own copies of tile t), barrier (tile t visible
+    # to the CTA, and every thread is done reading stage (t+1)&1 from step t-1), issue tile t+1 into stage (t+1)&1, commit, then
+    # the fragment loads read stage t&1.
+    nat = UOp.native(_ISSUE, fmt=True)
+    k0 = [_sconst(0) for _ in ks]
+    issues0 = [nat.call(buf.index(soff), p.index(gaddr(k0, goff))) for p, buf, _, _, copies, gaddr, _ in bufs for goff, soff in copies]
+    commit0 = UOp.native(_COMMIT, fmt=True).call(*issues0)
+    wait = UOp.native(_WAIT.format(n=0), fmt=True).call(r)
+    bar = UOp(Ops.BARRIER, src=(wait,))
+    nxt, cur = ((step + one) & one), (step & one)
+    issues = []
+    for p, buf, _, stage, copies, gaddr, _ in bufs:
+      bw = buf.after(bar)
+      issues += [nat.call(bw.index(nxt * _sconst(stage) + soff), p.index(gaddr(knext, goff))) for goff, soff in copies]
+    commit = UOp.native(_COMMIT, fmt=True).call(*issues)
+    for p, buf, _, stage, _, _, repl_off in bufs:
+      br = buf.after(bar, commit)
+      for ld, n, off in repl_off:
+        o2 = cur * _sconst(stage) + off
+        repl[ld] = br.index(o2).load() if ld.src[0].op is Ops.INDEX else vshrink(br, o2, n).load()
+    rsub[ks[0]] = ks[0].replace(src=(ks[0].src[0].after(commit0),))
+  else:
+    # synchronous: 16-byte global loads -> barrier (WAR vs the previous iteration's fragment loads) -> shared stores -> barrier
+    glds = [(buf, soff, vec, vshrink(p, gaddr(list(ks), goff), vec).load()) for p, buf, vec, _, copies, gaddr, _ in bufs for goff, soff in copies]
+    bar1 = UOp(Ops.BARRIER, src=tuple(g for *_, g in glds))
+    sts = [vshrink(buf.after(bar1), soff, vec).store(g) for buf, soff, vec, g in glds]
+    bar2 = UOp(Ops.BARRIER, src=tuple(sts))
+    for p, buf, _, _, _, _, repl_off in bufs:
+      br = buf.after(bar2)
+      for ld, n, off in repl_off: repl[ld] = br.index(off).load() if ld.src[0].op is Ops.INDEX else vshrink(br, off, n).load()
+  return plans
