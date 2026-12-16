@@ -67,7 +67,7 @@ class TestHCQ2MultiProgress(unittest.TestCase):
 
   def test_fan_in_allreduce_long(self):
     for lengths in ([1100, 1080, 1060, 1051], [1051, 1060, 1080, 1100], [1100] * 4):
-      ls = {q: n for q, n in zip(self.qs[::2], lengths)}
+      ls = dict(zip(self.qs[::2], lengths))
       # every lane waits at its midpoint for every other lane's midpoint, then finishes: a staged allreduce
       signals = {i: (q, ls[q] // 2 - 1) for i, q in enumerate(ls)}
       waits = {q: [(ls[q] // 2, t) for t, p in enumerate(ls) if p != q] for q in ls}
