@@ -12,6 +12,10 @@ settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
 
+def _steps(got, ref, bits):
+  def o(u): return (1 << (bits-1)) - u if u & (1 << (bits-1)) else u
+  return abs(o(int(got)) - o(int(ref)))
+
 class TestTranscendentalMath(unittest.TestCase):
   @unittest.skipUnless(dtypes.float64 in supported_dtypes, f"no float64 on {Device.DEFAULT}")
   @unittest.skipIf(DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"}, "crashed")
@@ -173,6 +177,15 @@ class TestTranscendentalVectorized(unittest.TestCase):
 
   def test_sqrt_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sqrt, np.sqrt, (0, 100), vec_size)
+
+class TestSinCodyWaite(unittest.TestCase):
+  # multiples of pi under 30 go through Cody-Waite, refs are correctly rounded
+  def test_sin_f32_near_multiple_of_pi(self):
+    cases = [(0x40490FDB, 0xB3BBBD2E), (0x40C90FDB, 0x343BBD2E), (0x41C90FDB, 0x353BBD2E)]
+    x = np.array([c[0] for c in cases], dtype=np.uint32).view(np.float32)
+    for t in (0, 2):
+      with Context(TRANSCENDENTAL=t): got = Tensor(x).sin().numpy().view(np.uint32)
+      for (xh, ref), g in zip(cases, got): self.assertLessEqual(_steps(g, ref, 32), 3, f"sin({xh:#x}) TRANSCENDENTAL={t} got {int(g):#x}")
 
 if __name__ == '__main__':
   unittest.main()
