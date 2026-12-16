@@ -39,21 +39,15 @@ class TestCTASmemComposed(unittest.TestCase):
     self.assertNotIn("__shared__", src)
 
   def test_guard2_declines_paired_reductions(self):
-    stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=2)
+    stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=3)
     self.assertEqual(stats["declined"], 1)
     self.assertNotIn("cp.async", src)
 
   def test_guard4_accepts_then_falls_back(self):
-    stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=4)
+    stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=4)
     self.assertEqual((stats["eligible"], stats["fallback"]), (1, 1))
     self.assertNotIn("cp.async", src)
     self.assertEqual(src, render(swiglu(), self.ren)[1])
-
-  def test_guard5_stages_both_reductions(self):
-    stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)
-    self.assertEqual((stats["eligible"], stats["fallback"]), (1, 0))
-    self.assertIn("cp.async.cg.shared.global", src)
-    self.assertIn("__shared__", src)
 
   def test_mode3_stages_gate_and_up_together(self):
     # one K loop feeds both WMMA sets: the shared x tile and the two weight tiles go through one cp.async pipeline with ldmatrix
@@ -63,7 +57,7 @@ class TestCTASmemComposed(unittest.TestCase):
     self.assertEqual(len(cta_smem.LAST["tiles"]), 3)
     self.assertGreater(cta_smem.LAST["ldm_x4"], 0)
     for s in ("ldmatrix.sync.aligned.m8n8.x4", "cp.async.cg.shared.global", "__shared__"): self.assertIn(s, src)
-    self.assertNotEqual(src, render(swiglu(), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)[1])
+    self.assertNotEqual(src, render(swiglu(), self.ren)[1])
 
   def test_mode3_gate_and_up_tile_fits_registers(self):
     # two accumulator sets: no 128x128 CTA tile with 64x64 warp tiles (4 warps)
@@ -79,7 +73,7 @@ class TestCTASmemComposed(unittest.TestCase):
 
   def test_small_weights_are_not_projections(self):
     # level 4+ paired reductions need a dense weight with both dims >= 1024
-    stats, _ = render(swiglu(M=1024, K=512, N=512), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)
+    stats, _ = render(swiglu(M=1024, K=512, N=512), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
     self.assertEqual(stats["declined"], 1)
 
 if __name__ == '__main__':

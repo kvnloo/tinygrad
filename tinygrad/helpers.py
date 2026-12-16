@@ -249,12 +249,12 @@ JIT = ContextVar("JIT", 1)
 WINO, CAPTURING, NO_COLOR = ContextVar("WINO", 0), ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
 TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 1), ContextVar("TC_MIN_GLOBALS", 0)
-# TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA (1|2: cp.async double buffer, 3: O17 pipeline), CUDA sm_80+
+# TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA through the O17 cp.async/ldmatrix pipeline, CUDA sm_80+
 TC_CTA_SMEM = ContextVar("TC_CTA_SMEM", 0)
 TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
-TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM>=3): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
-TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM>=3): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
-TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM>=3): 2D Group-M L2 CTA swizzle width (0 = off)
+TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
+TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
+TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM): 2D Group-M L2 CTA swizzle width (0 = off)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)

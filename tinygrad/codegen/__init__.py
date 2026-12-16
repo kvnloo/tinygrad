@@ -472,9 +472,9 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # TC_CTA_SMEM (CUDA sm_80+) stages the CTA tensor core operand tiles in shared memory behind a cp.async pipeline
   staged = apply_cta_smem(sink, ren) if cta else sink
   if cta and staged is sink and TC_CTA_GUARD.value != 0:
-    # the CTA pass declined the retiled kernel: mode 3 retries as mode 2, mode 2 reschedules it from the original AST as TC_CTA_SMEM=0
+    # the CTA pass declined the retiled kernel: reschedule it from the original AST as TC_CTA_SMEM=0
     CTA_STATS["fallback"] += 1
-    with Context(TC_CTA_SMEM=2 if TC_CTA_SMEM.value == 3 else 0): return full_rewrite_to_sink(ast, ren, optimize)
+    with Context(TC_CTA_SMEM=0): return full_rewrite_to_sink(ast, ren, optimize)
   sink = staged
 
   # this was the linearizer

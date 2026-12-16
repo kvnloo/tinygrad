@@ -3,7 +3,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.late.cta_smem import cta_smem_supported
 from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, getenv, DEBUG, prod, dedup, TC_OPT, TC_SELECT
-from tinygrad.helpers import TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM, TC_CTA_GUARD
+from tinygrad.helpers import TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM
 from tinygrad.uop.ops import Ops, GroupOp, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
@@ -21,20 +21,6 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], um:int, un:int, lm:int, ln:int
   return tk
 
 def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
-  if TC_CTA_SMEM.value < 3:
-    # O15 exact tile picker (byte-identical)
-    best = None
-    for ln in (4, 2, 1):
-      if (tk:=_try_cta_tile(k, tc_rngs, 4, 4, 2, ln)) is None: continue
-      best = tk
-      if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= 128, False): break
-    # TC_CTA_GUARD >= 5: launch the smaller CTA grid dim fastest (the last global is blockIdx.x), so the CTAs in flight share the tiles of the
-    # larger operand (the weight of a wide projection) through L2 instead of each streaming them from DRAM again
-    if best is not None and TC_CTA_GUARD.value >= 5 and len(g:=best.axes_of(AxisType.GLOBAL)) == 2 and \
-       resolve(best.full_shape[g[1]] > best.full_shape[g[0]], False):
-      try: best.apply_opt(Opt(OptOps.SWAP, g[0], g[1]))
-      except KernelOptError: pass
-    return best
   # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
   is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
   n_sm = 58 if is_l4 else 108

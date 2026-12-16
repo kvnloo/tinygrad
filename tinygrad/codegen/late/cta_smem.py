@@ -1,12 +1,9 @@
 # Cooperative CTA shared-memory staging of tensor core operand tiles in the reduce loop (CUDA sm_80+), opt-in with TC_CTA_SMEM.
-#   TC_CTA_SMEM=1|2  O16B: each WMMA K loop nest (one loop, or a K axis split in two) gets a 2-stage cp.async double buffer with
-#                    +16B padded rows, one __syncthreads per K step.
-#   TC_CTA_SMEM=3    O17: one K loop nest (one or two loops) shared by every WMMA, with any number of staged operands (the shared A
-#                    and the two B operands of a fused gate*up included): bank-conflict-free XOR-swizzled SMEM, K-slice grouping
-#                    (BK=32/64, fewer barriers and wider row coalescing), a multi-stage cp.async.cg pipeline, thread-verified
-#                    ldmatrix.sync.aligned.m8n8.x4/.x2 fragment loads (paired B x4, .trans, staggered A prefetch) and a 2D Group-M
-#                    L2 CTA grid swizzle.
-# In both modes operands too small to split over the CTA (a fused norm vector) stay in global memory.
+# One K loop nest (one or two loops) is shared by every WMMA, with any number of staged operands (the shared A and the two B
+# operands of a fused gate*up included): bank-conflict-free XOR-swizzled SMEM, K-slice grouping (BK=32/64, fewer barriers and
+# wider row coalescing), a multi-stage cp.async.cg pipeline, thread-verified ldmatrix.sync.aligned.m8n8.x4/.x2 fragment loads
+# (paired B x4, .trans, staggered A prefetch) and a 2D Group-M L2 CTA grid swizzle.
+# Operands too small to split over the CTA (a fused norm vector) stay in global memory.
 from __future__ import annotations
 from typing import Any, Callable, TYPE_CHECKING
 if TYPE_CHECKING: import numpy as np  # numpy is optional for tinygrad: imported lazily, only when the pass runs
@@ -234,14 +231,14 @@ def apply_cta_smem(sink:UOp, ren) -> UOp:
   try:
     try: import numpy as np
     except ImportError as e: raise _Skip("numpy is not installed") from e
-    return _apply(sink, ren) if TC_CTA_SMEM.value >= 3 else _apply_o16(sink, ren)
+    return _apply(sink, ren)
   except _Skip as e:
     LAST.clear()
     LAST.update(engaged=False, reason=str(e))
     if DEBUG >= 3: print(f"cta_smem: skipped: {e}")
     return sink
 
-# ** helpers shared by both modes
+# ** helpers
 
 def _k_nests(topo:list[UOp], wmmas:list[UOp]) -> list[tuple[UOp, ...]]:
   # the K loop nest each WMMA runs in, outermost first (a split K axis orders by its RANGE arg); nests must be disjoint
@@ -290,9 +287,9 @@ def _sample_points(vmax:list[int]) -> list[tuple[int, ...]]:
   rng = np.random.default_rng(13)
   return pts + [tuple(int(rng.integers(0, m + 1)) for m in vmax) for _ in range(6)]
 
-def _plan_operand(p:UOp, lds:list[tuple[UOp, int]], var:list[UOp], vmax:list[int], lenv:dict, T:int, stage_small:bool) -> tuple|None:
+def _plan_operand(p:UOp, lds:list[tuple[UOp, int]], var:list[UOp], vmax:list[int], lenv:dict, T:int) -> tuple|None:
   # (base, H, W, R, coef, vec): the operand's tile is a dense H x W box with row pitch R that translates by coef per unit step of
-  # each block id / K loop in var. None: a small operand that stays global (stage_small=False, or its footprint does not stage).
+  # each block id / K loop in var. None: a small operand that stays in global memory.
   vec = VEC_BYTES // p.dtype.itemsize
   def footprint(pt:tuple[int, ...]) -> np.ndarray:
     env = {**lenv, **{v: np.asarray(x, dtype=np.int64) for v, x in zip(var, pt)}}
@@ -300,20 +297,15 @@ def _plan_operand(p:UOp, lds:list[tuple[UOp, int]], var:list[UOp], vmax:list[int
     return np.unique(np.concatenate([(_eval(ld.src[0].src[1], env, memo)[..., None] + np.arange(n, dtype=np.int64)).ravel() for ld, n in lds]))
   pts = _sample_points(vmax)
   f0 = footprint(pts[0])
-  small = len(f0) * p.dtype.itemsize <= SMALL_BYTES
-  if small and not stage_small: return None
-  try:
-    if (bx:=_box(f0)) is None: raise _Skip(f"{p.arg.slot}: footprint is not a dense 2D box")
-    b0, H, W, R = bx
-    coef = [int(footprint(tuple(int(i == j) for j in range(len(var))))[0]) - b0 if vmax[i] >= 1 else 0 for i in range(len(var))]
-    for pt in pts[1:]:
-      if not np.array_equal(footprint(pt), f0 + sum(c * x for c, x in zip(coef, pt))):
-        raise _Skip(f"{p.arg.slot}: footprint is not a translation in the block ids / k")
-    if W % vec or R % vec or b0 % vec or any(c % vec for c in coef): raise _Skip(f"{p.arg.slot}: tile not {VEC_BYTES}-byte aligned")
-    if (H * W // vec) % T: raise _Skip(f"{p.arg.slot}: {H * W // vec} 16-byte chunks do not split over {T} threads")
-  except _Skip:
-    if small: return None
-    raise
+  if len(f0) * p.dtype.itemsize <= SMALL_BYTES: return None
+  if (bx:=_box(f0)) is None: raise _Skip(f"{p.arg.slot}: footprint is not a dense 2D box")
+  b0, H, W, R = bx
+  coef = [int(footprint(tuple(int(i == j) for j in range(len(var))))[0]) - b0 if vmax[i] >= 1 else 0 for i in range(len(var))]
+  for pt in pts[1:]:
+    if not np.array_equal(footprint(pt), f0 + sum(c * x for c, x in zip(coef, pt))):
+      raise _Skip(f"{p.arg.slot}: footprint is not a translation in the block ids / k")
+  if W % vec or R % vec or b0 % vec or any(c % vec for c in coef): raise _Skip(f"{p.arg.slot}: tile not {VEC_BYTES}-byte aligned")
+  if (H * W // vec) % T: raise _Skip(f"{p.arg.slot}: {H * W // vec} 16-byte chunks do not split over {T} threads")
   return b0, H, W, R, coef, vec
 
 def _smem_buffer(slot:int, dtype:DType, n:int) -> UOp:
@@ -353,7 +345,7 @@ def _finish(sink:UOp) -> UOp:
   sink = graph_rewrite(sink, pm_lower_divmod, name="cta smem divmod")
   return graph_rewrite(sink, pm_cast_const, name="cta smem cast consts", walk=True)
 
-# ** TC_CTA_SMEM=3 (O17)
+# ** the O17 pipeline
 
 def _apply(sink:UOp, ren) -> UOp:
   topo = list(sink.toposort())
@@ -370,7 +362,7 @@ def _apply(sink:UOp, ren) -> UOp:
   budget, slot = _smem_state(topo, ren)
   base_plans = []
   for p, lds in _operand_loads(topo, wmmas, r).items():
-    if (plan:=_plan_operand(p, lds, var, vmax, lenv, T, stage_small=False)) is not None: base_plans.append((p, lds, *plan))
+    if (plan:=_plan_operand(p, lds, var, vmax, lenv, T)) is not None: base_plans.append((p, lds, *plan))
   if not base_plans: raise _Skip("no operand to stage")
   use_swizzle = bool(TC_CTA_SWIZZLE.value)
   KG, S, raw_plans = _try_kgroup(base_plans, Ki, K, T, budget, use_swizzle)
@@ -516,70 +508,3 @@ def _grid_swizzle(sink:UOp, gsp:list[UOp], gsz:list[int], width:int) -> tuple[UO
     swiz_gy, swiz_gx = _simp(first_gy + rem.alu(Ops.TRUNCMOD, cur_g)), _simp(rem.alu(Ops.TRUNCDIV, cur_g))
   ph_x, ph_y = UOp.variable("cta_gx", 0, GX - 1, gx.dtype), UOp.variable("cta_gy", 0, GY - 1, gy.dtype)
   return sink.substitute({gx: ph_x, gy: ph_y}, name="cta grid swizzle ph").substitute({ph_x: swiz_gx, ph_y: swiz_gy}, name="cta grid swizzle"), G
-
-# ** TC_CTA_SMEM=1|2 (O16B)
-
-def _apply_o16(sink:UOp, ren) -> UOp:
-  topo = list(sink.toposort())
-  wmmas = [u for u in topo if u.op is Ops.WMMA]
-  nests = _k_nests(topo, wmmas)
-  _, gsp, lsz, gsz, lenv, tid = _launch(topo)
-  T = prod(lsz)
-  budget, slot = _smem_state(topo, ren)
-  repl: dict[UOp, UOp] = {}
-  rsub: dict[UOp, UOp] = {}
-  tiles: list[dict] = []
-  unstaged: list[int] = []
-  nat, one = UOp.native(_ISSUE, fmt=True), _sconst(1)
-  for ks in nests:
-    r = ks[-1]  # the innermost loop steps the K tile
-    Ks = [_cint(x.src[0], "symbolic K loop") for x in ks]
-    if prod(Ks) < 2: raise _Skip("trivial K loop")
-    var, vmax = gsp + list(ks), [n - 1 for n in gsz + Ks]
-    zero = {v: _sconst(0) for v in var}
-    bufs = []
-    for p, lds in _operand_loads(topo, [w for w in wmmas if _nest(w) == ks], r).items():
-      if (plan:=_plan_operand(p, lds, var, vmax, lenv, T, stage_small=True)) is None:
-        unstaged.append(p.arg.slot)
-        continue
-      b0, H, W, R, coef, vec = plan
-      pad = PAD_BYTES // p.dtype.itemsize
-      stage = H * (W + pad)
-      if (nbytes:=2 * stage * p.dtype.itemsize) > budget: raise _Skip(f"{p.arg.slot}: shared memory {nbytes} B over budget {budget} B")
-      budget -= nbytes
-      gbase = _sconst(b0)
-      for v, c in zip(gsp, coef):
-        if c: gbase = gbase + v * _sconst(c)
-      def gaddr(kv:list[UOp], goff:UOp, gbase=gbase, kc=coef[len(gsp):]) -> UOp:
-        for x, c in zip(kv, kc):
-          if c: gbase = gbase + x * _sconst(c)
-        return gbase + goff
-      offs = [(ld, n, _smem_elem_off(*_tile_coords(ld, b0, H, R, zero), H, W, pad, None)) for ld, n in lds]
-      bufs.append((p, _smem_buffer(slot, p.dtype, 2 * stage), stage, _copies(tid, T, H, W, R, vec, pad, None), gaddr, offs))
-      slot += 1
-      tiles.append(dict(slot=p.arg.slot, H=H, W=W, R=R, coef=coef))
-    if not bufs: raise _Skip("no operand to stage")
-    # the next K tile (clamped at the last step: that copy goes to the idle stage and is waited for after the loop)
-    if len(ks) == 1: knext = [(r < _sconst(Ks[0] - 1)).where(r + one, r)]
-    else:
-      o, i = ks
-      more = i < _sconst(Ks[1] - 1)
-      knext = [more.where(o, (o < _sconst(Ks[0] - 1)).where(o + one, o)), more.where(i + one, _sconst(0))]
-    step = r if len(ks) == 1 else ks[0] * _sconst(Ks[1]) + ks[1]
-    # cp.async double buffer: the prologue copies tile 0 into stage 0. each step: wait(own copies of tile t), barrier (tile t visible
-    # to the CTA, and every thread is done reading stage (t+1)&1 from step t-1), issue tile t+1 into stage (t+1)&1, commit, then
-    # the fragment loads read stage t&1.
-    commit0 = UOp.native(_COMMIT, fmt=True).call(*[nat.call(buf.index(soff), p.index(gaddr([_sconst(0)] * len(ks), goff)))
-                                                   for p, buf, _, copies, gaddr, _ in bufs for goff, soff in copies])
-    bar = UOp(Ops.BARRIER, src=(UOp.native(_WAIT.format(n=0), fmt=True).call(r),))
-    nxt, cur = ((step + one) & one), (step & one)
-    commit = UOp.native(_COMMIT, fmt=True).call(*[nat.call(buf.after(bar).index(nxt * _sconst(stage) + soff), p.index(gaddr(knext, goff)))
-                                                  for p, buf, stage, copies, gaddr, _ in bufs for goff, soff in copies])
-    for p, buf, stage, _, _, offs in bufs:
-      for ld, n, off in offs: repl[ld] = _smem_load(buf.after(bar, commit), ld, n, cur * _sconst(stage) + off)
-    rsub[ks[0]] = ks[0].replace(src=(ks[0].src[0].after(commit0),))
-  sink = _drain(sink.substitute(repl, name="cta smem loads"), rsub)
-  LAST.clear()
-  LAST.update(engaged=True, reason="", mode=2, threads=T, nests=[len(nest) for nest in nests], unstaged=unstaged, tiles=tiles)
-  if DEBUG >= 3: print(f"cta_smem: mode 2, {T} threads, tiles {tiles}")
-  return _finish(sink)
