@@ -312,6 +312,10 @@ class RandMixin(OpMixin):
     print(q.scaled_dot_product_attention(k, v).numpy())
     ```
     """
+    # single query decode over a long KV: split the keys into parallel partial softmax states and fold them
+    if self.ndim == 4 and self.shape[-2] == 1 and dropout_p == 0.0 and not is_causal:
+      from tinygrad.nn.splitkv import SPLITKV, route_sdpa
+      if SPLITKV and (out := route_sdpa(self, key, value, attn_mask, dropout_p, is_causal, enable_gqa)) is not None: return cast(Self, out)
     # GQA: https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
     if enable_gqa:
       key = key.repeat_interleave(int(self.shape[-3] // key.shape[-3]), dim=-3)
