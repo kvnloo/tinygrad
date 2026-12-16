@@ -255,6 +255,7 @@ TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (
 TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM>=3): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
 TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM>=3): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
 TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM>=3): 2D Group-M L2 CTA swizzle width (0 = off)
+TC_CTA_STAGES = ContextVar("TC_CTA_STAGES", 0)  # O17 (TC_CTA_SMEM>=3): cp.async ring depth, 0 = auto (4, else 2)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
