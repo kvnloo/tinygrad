@@ -6,7 +6,7 @@ from tinygrad.codegen import to_program
 from tinygrad.codegen.late import cta_smem
 from tinygrad.codegen.late.cta_smem import _swiz_params, _smem_elem_off, _can_hoist_ksub, cta_smem_supported
 from tinygrad.renderer.cstyle import CUDARenderer
-from tinygrad.helpers import Target, Context, TC_CTA_SMEM, CP_ASYNC
+from tinygrad.helpers import Target, Context, TC_CTA_SMEM
 
 def cuda_renderer(arch:str) -> CUDARenderer:
   # render only, nvrtc is not needed to produce the source
@@ -76,7 +76,6 @@ class TestCTASmemSwizzle(unittest.TestCase):
 class TestCTASmemCodegen(unittest.TestCase):
   def test_defaults_off(self):
     self.assertEqual(TC_CTA_SMEM.value, 0)
-    self.assertEqual(CP_ASYNC.value, 0)
 
   def test_supported_renderers(self):
     self.assertTrue(cta_smem_supported(cuda_renderer("sm_80")))

@@ -3,8 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD, TC_CTA_MIN_M, TC_CTA_SM89_NK
-from tinygrad.helpers import TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP
+from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
@@ -31,7 +30,6 @@ from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.cta_smem import apply_cta_smem
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
-from tinygrad.codegen.late.cp_async import apply_cp_async
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -283,7 +281,7 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms),
   4 also up to two REDUCEs sharing the output ranges (SwiGLU gate*up) and affine (non-dense, e.g. head-major) operand loads, for
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
-  K loop (postrange _apply_tc_opt), the smaller CTA grid dim launched fastest and no sm_89 size rules. Level >= 4 kernels the cta_smem
+  K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest. Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True
@@ -350,16 +348,7 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
       continue
     if level < 4 or not any(affine(l) for l in ls): return False
     relaxed = True
-  if relaxed and not any(weight(l) for l in leaves): return False
-  # N: the output range of the (dense) weight operand
-  N = max((i.src[0].arg for l in leaves for i in l.ranges if i not in ks and i in r.ranges), default=0)
-  sm89 = getattr(ren.target, "arch", "") == "sm_89"
-  # sm_89 below level 5: the staged 128x128 tile walking N fastest loses on wide up projections and at M < 1024 (L4 weight re-reads);
-  # level 5 launches the smaller grid dim fastest (heuristic _cta_smem_tiles) and drops both rules
-  sm89 = sm89 and level < 5
-  if sm89 and (nk:=TC_CTA_SM89_NK.value) and N >= nk * K: return False
-  if (min_m:=TC_CTA_MIN_M.value) < 0: min_m = 1024 if sm89 and not (TC_CTA_SM89_NK.value and K >= TC_CTA_SM89_NK.value * N) else 0
-  return not any(i.src[0].arg < min_m for i in r.ranges)
+  return not (relaxed and not any(weight(l) for l in leaves))
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
@@ -390,9 +379,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # TC_CTA_SMEM only retiles kernels cta_gemm_eligible accepts, every other kernel is scheduled exactly as with TC_CTA_SMEM=0
     if TC_CTA_SMEM and not ast.arg.beam and TC_OPT.value == 1 and USE_TC.value == 1:
       CTA_STATS["eligible" if (cta:=cta_gemm_eligible(sink, ren, TC_CTA_GUARD.value)) else "declined"] += 1
-    # Single-projection mode 3 only. Re-enter from the untouched AST for paired reductions.
-    if cta and TC_CTA_SMEM.value == 3 and sum(u.op is Ops.REDUCE for u in sink.toposort()) > 1:
-      with Context(TC_CTA_SMEM=2): return full_rewrite_to_sink(ast, ren, optimize)
     with Context(TC_CTA_SMEM=TC_CTA_SMEM.value if cta else 0): sink = apply_opts(sink, ren, beam=ast.arg.beam)
 
   # ** expander (expand_rewrite) **
@@ -473,12 +459,10 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
-  # cp.async (sm_80+) two-stage pipelining of the tensor core reduce loop's global loads, opt-in with CP_ASYNC=1|2
-  # TC_CTA_SMEM (CUDA sm_80+) stages the CTA tensor core operand tiles in shared memory (mode 2 with its own cp.async double buffer);
-  # the O3 register cp.async pass only runs on kernels the CTA pass left alone
-  staged = apply_cta_smem(sink, ren) if cta else apply_cp_async(sink, ren)
+  # TC_CTA_SMEM (CUDA sm_80+) stages the CTA tensor core operand tiles in shared memory behind a cp.async pipeline
+  staged = apply_cta_smem(sink, ren) if cta else sink
   if cta and staged is sink and TC_CTA_GUARD.value != 0:
-    # the CTA pass declined the retiled kernel: reschedule it from the original AST exactly as TC_CTA_SMEM=0
+    # the CTA pass declined the retiled kernel: mode 3 retries as mode 2, mode 2 reschedules it from the original AST as TC_CTA_SMEM=0
     CTA_STATS["fallback"] += 1
     with Context(TC_CTA_SMEM=2 if TC_CTA_SMEM.value == 3 else 0): return full_rewrite_to_sink(ast, ren, optimize)
   sink = staged
@@ -628,8 +612,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
-                     DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD, TC_CTA_MIN_M,
-                     TC_CTA_SM89_NK, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP)
+                     DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM,
+                     TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
