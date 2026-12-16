@@ -383,6 +383,18 @@ class TestBitCast(unittest.TestCase):
     a = Tensor([1.0], dtype=dtypes.float32).cast(dtypes.bfloat16)
     assert a.bitcast(dtypes.half).numpy()[0] == 1.875
 
+  @unittest.skipUnless(dtypes.half in supported_dtypes, f"no half on {Device.DEFAULT}")
+  def test_bitcast_view_matvec_offsets(self):
+    # half weights stored as bytes at an offset (a GGUF tensor in its file) are loaded through a view, which is only as aligned as its offset
+    n, k = 64, 512
+    w = np.random.default_rng(0).standard_normal((n, k)).astype(np.float16)
+    x = np.random.default_rng(1).standard_normal(k).astype(np.float16)
+    for off in (0, 2, 6, 8, 64):
+      with self.subTest(off=off):
+        raw = Tensor(np.concatenate([np.zeros(off, np.uint8), w.view(np.uint8).ravel(), np.zeros(16, np.uint8)])).realize()
+        out = (raw[off:off+w.nbytes].bitcast(dtypes.half).reshape(n, k) @ Tensor(x)).float().numpy()
+        np.testing.assert_allclose(out, w.astype(np.float32) @ x.astype(np.float32), rtol=2e-2, atol=2e-2)
+
 class TestInt16DType(TestDType): DTYPE = dtypes.int16
 
 class TestUint16DType(TestDType):
