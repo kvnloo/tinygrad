@@ -20,7 +20,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   TC_SELECT -- specifies which tensor core(s) to use for optimization (default -1)
     -1: iterates through all available tensor cores in order and uses the first one that matches the requirements (dims and dtypes)
     [0-N]: uses only the n'th tensor core available; useful for search
-  TC_OPT -- controls which kinds of kernels may be eligible for tensor cores application (default 2 during BEAM, 0 otherwise)
+  TC_OPT -- controls which kinds of kernels may be eligible for tensor cores application (default 2 during BEAM, 1 otherwise)
     0: applies to only kernels with a single reduce axis and direct Ops.LOAD into Ops.MUL
     1: allows kernels with multiple reduce axes and also multiplication of Ops.CAST'd buffers
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
