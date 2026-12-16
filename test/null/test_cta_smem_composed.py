@@ -2,9 +2,10 @@ import unittest
 from unittest import mock
 from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops
-from tinygrad.codegen import to_program, CTA_STATS
+from tinygrad.codegen import to_program, to_program_cache, CTA_STATS
+from tinygrad.codegen.late import cta_smem
 from tinygrad.renderer.cstyle import CUDARenderer
-from tinygrad.helpers import Target, Context, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_SM89_NK
+from tinygrad.helpers import Target, Context, TC_CTA_SMEM, TC_CTA_GUARD
 
 def cuda_renderer(arch:str) -> CUDARenderer:
   # render only, nvrtc is not needed to produce the source
@@ -12,6 +13,8 @@ def cuda_renderer(arch:str) -> CUDARenderer:
     return CUDARenderer(Target("CUDA", arch=arch))
 
 def render(out:Tensor, ren, **ctx) -> tuple[dict[str, int], str]:
+  # drop compiled programs: a GEMM rendered before under the same config would skip the CTA pass and count nothing
+  to_program_cache.clear()
   before = dict(CTA_STATS)
   (ast,) = [k.src[0] for k in out.schedule_linear().src if k.src and k.src[0].op is Ops.SINK]
   with Context(**ctx): src = next(s.arg for s in to_program(ast, ren).src if s.op is Ops.SOURCE)
@@ -28,7 +31,6 @@ class TestCTASmemComposed(unittest.TestCase):
     # everything here is opt-in: TC_CTA_SMEM=0 and the guard default (2) never takes paired reductions
     self.assertEqual(TC_CTA_SMEM.value, 0)
     self.assertEqual(TC_CTA_GUARD.value, 2)
-    self.assertEqual(TC_CTA_SM89_NK.value, 3)
 
   def test_default_swiglu_is_untouched(self):
     stats, src = render(swiglu(), self.ren)
@@ -53,10 +55,21 @@ class TestCTASmemComposed(unittest.TestCase):
     self.assertIn("cp.async.cg.shared.global", src)
     self.assertIn("__shared__", src)
 
-  def test_mode3_reenters_paired_reductions_as_mode2(self):
+  def test_mode3_stages_gate_and_up_together(self):
+    # one K loop feeds both WMMA sets: the shared x tile and the two weight tiles go through one cp.async pipeline with ldmatrix
     stats, src = render(swiglu(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
-    self.assertEqual(stats["eligible"], 2)
-    self.assertEqual(src, render(swiglu(), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)[1])
+    self.assertEqual((stats["eligible"], stats["fallback"]), (1, 0))
+    self.assertTrue(cta_smem.LAST["engaged"])
+    self.assertEqual(len(cta_smem.LAST["tiles"]), 3)
+    self.assertGreater(cta_smem.LAST["ldm_x4"], 0)
+    for s in ("ldmatrix.sync.aligned.m8n8.x4", "cp.async.cg.shared.global", "__shared__"): self.assertIn(s, src)
+    self.assertNotEqual(src, render(swiglu(), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)[1])
+
+  def test_mode3_gate_and_up_tile_fits_registers(self):
+    # two accumulator sets: no 128x128 CTA tile with 64x64 warp tiles (4 warps)
+    render(swiglu(M=4096), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
+    self.assertTrue(cta_smem.LAST["engaged"])
+    self.assertFalse(cta_smem.LAST["threads"] == 128 and all(t["H"] == 128 for t in cta_smem.LAST["tiles"]))
 
   def test_guard5_single_gemm_matches_guard2(self):
     a, b = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, 2048, dtype=dtypes.half)
