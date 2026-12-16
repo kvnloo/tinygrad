@@ -435,13 +435,10 @@ def _ldm_wrapper(n:int, trans:bool) -> str:
           f'  asm volatile("ldmatrix.sync.aligned.m8n8.x{n}{".trans" if trans else ""}.shared.b16 {{{regs}}}, [%{n}];\\n"\n'
           f'    : {outs} : "r"(a));\n  return r;\n}}\n')
 
-# __lo4/__hi4: the low/high two 32-bit regs of a 4-reg fragment (an ldmatrix.x4 of two paired B operands)
-_LDM_HALVES = r"""template <class D, class S> __device__ __forceinline__ D __lo4(S v) {
-  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[0]; d[1] = s[1]; return r;
-}
-template <class D, class S> __device__ __forceinline__ D __hi4(S v) {
-  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[2]; d[1] = s[3]; return r;
-}"""
+def _ldm_half(name:str, first:int) -> str:
+  # __lo4/__hi4: the low/high two 32-bit regs of a 4-reg fragment (an ldmatrix.x4 of two paired B operands)
+  return (f"template <class D, class S> __device__ __forceinline__ D {name}(S v) {{\n"
+          f"  D r; int *d = (int *)(&r), *s = (int *)(&v); d[0] = s[{first}]; d[1] = s[{first + 1}]; return r;\n}}")
 
 class CUDARenderer(CStyleLanguage):
   global_max = (2147483647, 65535, 65535)
@@ -506,7 +503,8 @@ class CUDARenderer(CStyleLanguage):
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
       or (count in (2,4,8,16) and dt in (*dtypes.fp8s, dtypes.int8, dtypes.uint8))]
     if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, str) and "__ldm_" in u.src[0].arg.code for u in uops):
-      prefix.append("".join(_ldm_wrapper(n, trans) for n in (4, 2) for trans in (False, True)) + _LDM_HALVES)
+      prefix.append("".join(_ldm_wrapper(n, trans) for n in (4, 2) for trans in (False, True)) + _ldm_half("__lo4", 0) + "\n" +
+                    _ldm_half("__hi4", 2))
     dt_map_in = { dtypes.f32: "tf32", dtypes.f16: "f16", dtypes.bf16: "bf16", dtypes.fp8e4m3: "e4m3", dtypes.fp8e5m2: "e5m2" }
     dt_map_out = { dtypes.f32: "f32", dtypes.f16: "f16" }
     for name, (N, M, K), dtype_in, dtype_out, upcast_sizes in wmma_args(uops):

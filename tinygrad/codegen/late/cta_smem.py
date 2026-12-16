@@ -18,10 +18,8 @@ VEC_BYTES = 16    # cooperative copy width per thread (one cp.async.cg)
 SMALL_BYTES = 512 # operands with a footprint up to this size may stay in global memory
 
 def cta_smem_supported(ren) -> bool:
-  arch = getattr(getattr(ren, "target", None), "arch", "") or ""
-  if type(ren).__name__ != "CUDARenderer" or not arch.startswith("sm_"): return False
-  try: return int(arch[3:].rstrip("a").rstrip("f")) >= 80
-  except ValueError: return False
+  # only the CUDA C renderer emits the inline asm; its arch parses like tc.get_cuda
+  return type(ren).__name__ == "CUDARenderer" and int(ren.target.arch[3:]) >= 80
 
 def _cval(u:UOp) -> int|None:
   while u.op is Ops.CAST: u = u.src[0]
@@ -70,15 +68,11 @@ def _box(f:np.ndarray) -> tuple[int, int, int, int]|None:
   return (base, H, W, R) if np.array_equal(f, want) else None
 
 # DIV/MOD were already lowered in this kernel; the new index math only divides non-negative values by positive constants
-def _lower_divmod(x:UOp, c:UOp) -> UOp|None:
+def _lower_divmod(d:UOp, x:UOp, c:UOp) -> UOp|None:
   if (v:=_cval(c)) is None or v <= 0: return None
-  if v & (v - 1) == 0: return x >> _sconst(v.bit_length() - 1)
-  return x.alu(Ops.TRUNCDIV, c)
-def _lower_mod(x:UOp, c:UOp) -> UOp|None:
-  if (v:=_cval(c)) is None or v <= 0: return None
-  return x & _sconst(v - 1) if v & (v - 1) == 0 else x.alu(Ops.TRUNCMOD, c)
-pm_lower_divmod = PatternMatcher([(UPat(Ops.DIV, src=(UPat.var("x"), UPat.var("c"))), _lower_divmod),
-                                  (UPat(Ops.MOD, src=(UPat.var("x"), UPat.var("c"))), _lower_mod)])
+  if v & (v - 1): return x.alu(Ops.TRUNCDIV if d.op is Ops.DIV else Ops.TRUNCMOD, c)
+  return x >> _sconst(v.bit_length() - 1) if d.op is Ops.DIV else x & _sconst(v - 1)
+pm_lower_divmod = PatternMatcher([(UPat((Ops.DIV, Ops.MOD), src=(UPat.var("x"), UPat.var("c")), name="d"), _lower_divmod)])
 
 def _sconst(v:int) -> UOp: return UOp.const(v, dtypes.int32)
 def _simp(u:UOp) -> UOp: return graph_rewrite(u, symbolic, name="cta_smem index")
@@ -106,10 +100,7 @@ def _smem_chunk_off(row:UOp, cv:UOp, W:int, pad:int, vec:int, swiz:tuple[int, in
 def _smem_elem_off(row:UOp, col:UOp, H:int, W:int, pad:int, swiz:tuple[int, int, int, int]|None) -> UOp:
   if H <= 1: return _simp(col)
   if swiz is None: return _simp(row * _sconst(W + pad) + col)
-  _, r_shift, mask, stride = swiz
-  rm = (row >> _sconst(r_shift)) if r_shift else row
-  cv = col >> _sconst(3)
-  return _simp(row * _sconst(stride) + ((cv ^ (rm & _sconst(mask))) << _sconst(3)) + (col & _sconst(7)))
+  return _simp(_smem_chunk_off(row, col >> _sconst(3), W, pad, 8, swiz) + (col & _sconst(7)))
 
 def _can_hoist_ksub(W:int, vec:int, swiz:tuple[int, int, int, int]|None, k_axis:str|None, step:int) -> bool:
   if k_axis == "col":
