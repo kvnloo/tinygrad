@@ -293,6 +293,9 @@ CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
+W3A = ContextVar("W3A", 0)
+MV_REUSE = ContextVar("MV_REUSE", 8)
+MV_MAX_BATCH = ContextVar("MV_MAX_BATCH", -1)
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
 USE_ATOMICS = ContextVar("USE_ATOMICS", 0)
