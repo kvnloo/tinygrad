@@ -2,6 +2,7 @@ import unittest
 from unittest import mock
 from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops
+from tinygrad import codegen
 from tinygrad.codegen import to_program
 from tinygrad.codegen.late import cta_smem
 from tinygrad.renderer.cstyle import CUDARenderer
@@ -20,7 +21,8 @@ def render(out:Tensor, **ctx) -> tuple[list[tuple[dict, dict]], str]:
     calls.append((dict(plan_map), ret:=real(wmmas, plan_map, *args)))
     return ret
   ast = out.schedule_linear().src[-1].src[0]
-  with mock.patch.object(cta_smem, "_match_ldm_fragments", spy), Context(**ctx):
+  # an empty program cache: a kernel rendered earlier in the session would skip the matcher
+  with mock.patch.object(cta_smem, "_match_ldm_fragments", spy), mock.patch.dict(codegen.to_program_cache, clear=True), Context(**ctx):
     src = next(s.arg for s in to_program(ast, cuda_renderer("sm_80")).src if s.op is Ops.SOURCE)
   return calls, src
 
