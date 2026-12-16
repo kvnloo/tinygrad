@@ -12,6 +12,10 @@ settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
 
+def _ulp_steps(got, ref, bits:int) -> int:
+  def ordered(u): return (1 << (bits-1)) - u if u & (1 << (bits-1)) else u
+  return abs(ordered(int(got)) - ordered(int(ref)))
+
 class TestTranscendentalMath(unittest.TestCase):
   @unittest.skipUnless(dtypes.float64 in supported_dtypes, f"no float64 on {Device.DEFAULT}")
   @unittest.skipIf(DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"}, "crashed")
@@ -48,6 +52,22 @@ class TestTranscendentalMath(unittest.TestCase):
       with self.subTest(dtype=dtype), np.errstate(all='ignore'):
         values = np.array([0.0, -0.0, math.inf, -math.inf, math.nan, -math.nan, 1.0, -1.0], dtype=np_dtype)
         np.testing.assert_allclose(Tensor(values).log2().numpy(), np.log2(values))
+
+  @Context(TRANSCENDENTAL=2)
+  def test_sqrt_ulp(self):
+    # exp2(log2(x)*0.5) alone is 44 ULP off on this one, ref is correctly rounded
+    x = np.array([0x01749150], dtype=np.uint32).view(np.float32)
+    self.assertLessEqual(_ulp_steps(Tensor(x).sqrt().numpy().view(np.uint32)[0], 0x207A37F2, 32), 1)
+
+  @Context(TRANSCENDENTAL=2)
+  def test_sqrt_special_values(self):
+    for dtype, np_dtype in ((dtypes.float16, np.float16), (dtypes.float32, np.float32)):
+      if dtype not in supported_dtypes: continue
+      with self.subTest(dtype=dtype), np.errstate(all='ignore'):
+        values = np.array([0.0, -0.0, math.inf, -math.inf, math.nan, -1.0, 1.0, 4.0, 0.25], dtype=np_dtype)
+        out = Tensor(values).sqrt().numpy()
+        np.testing.assert_equal(out, np.sqrt(values))
+        np.testing.assert_equal(np.signbit(out[:2]), [False, True])
 
   # TODO: WEBGPU produces incorrect values near infinity
   @unittest.skipIf(Device.DEFAULT == "WEBGPU", "WEBGPU incorrect values near inf")

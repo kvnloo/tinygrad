@@ -288,6 +288,8 @@ def get_transcendental_patterns(ops:tuple[Ops, ...], force_transcendental:bool) 
       pat += [(UPat(op, dtype=TRANSCENDENTAL_DTYPES, src=(UPat.var("d"),)), f),
               (UPat(op, dtype=tuple(dt for dt in dtypes.floats if dt not in TRANSCENDENTAL_DTYPES), src=(UPat.var("d"),), name="x"),
                 lambda x,d: d.cast(dtypes.float32).alu(x.op).cast(x.dtype))]
-  # rewrite SQRT to xpow 0.5
-  if Ops.SQRT not in ops or force_transcendental: pat.append((UPat(Ops.SQRT, src=UPat.var("d")), lambda d: xpow(d, d.const_like(0.5))))
+  # rewrite SQRT to xpow 0.5 and one newton step, exp2(log2(d)*0.5) alone loses bits for large and small d. 0 and inf have no step
+  if Ops.SQRT not in ops or force_transcendental:
+    def xsqrt(d:UOp) -> UOp: return (d.eq(0) | d.eq(math.inf)).where(d, ((y:=xpow(d, d.const_like(0.5))) + d / y) * 0.5)
+    pat.append((UPat(Ops.SQRT, src=UPat.var("d")), xsqrt))
   return PatternMatcher(pat)
