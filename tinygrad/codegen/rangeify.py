@@ -9,6 +9,10 @@ from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
+from tinygrad.dtype import dtypes
+from tinygrad.helpers import ContextVar
+FUSE_ROW = ContextVar("FUSE_ROW", 1)
+
 sys.setrecursionlimit(10000)
 
 def new_ranges(shape:tuple[sint, ...], rid=itertools.count(1)) -> tuple[UOp, ...]:
@@ -188,6 +192,61 @@ pm_simplify_graph = PatternMatcher([
   (UPat.var("x").store(UPat.var("x")), lambda x: UOp(Ops.NOOP).after(*a.src[1:]) if (a:=x.src[0]).op is Ops.AFTER else UOp(Ops.NOOP)),
 ])
 
+def fuse_row(sink:UOp) -> UOp|None:
+  # Only one observable result, one direct write, and no materialization or alias edges.
+  if len(sink.src) != 1 or (a:=sink.src[0]).op is not Ops.AFTER or len(a.src) != 2: return None
+  dst, end = a.src
+  if dst.op is not Ops.EXTERN or end.op is not Ops.END or len(end.src) not in (2,3) or end.src[0].op is not Ops.STORE: return None
+  dev = str(dst.device).split(':')[0]
+  if dev not in ('METAL','CUDA','NULL','CPU') or any(r.op is not Ops.RANGE or r.src[0].op is not Ops.CONST for r in end.src[1:]): return None
+  store, *rows, col = end.src
+  width = int(col.vmax)+1
+  if not 1024 <= width <= 14336 or width%1024 or dst.max_numel() > 2**30: return None
+  # One CUDA block cannot sustain the bandwidth for more than 32 KiB per input on a single row.
+  if dev=="CUDA" and not rows and width*dst.dtype.itemsize>32768: return None
+  def at(c): return rows[0]*width+c if rows else c
+  if store.src[0] is not dst.index(at(col)) or dst in store.src[1].backward_slice: return None
+  ops = store.src[1].toposort()
+  if any(u.op is Ops.EXTERN and u.arg.volatile for u in ops): return None
+  if any(u.op not in GroupOp.Elementwise|{Ops.INDEX,Ops.RANGE,Ops.EXTERN,Ops.CONST,Ops.REDUCE,Ops.STAGE} for u in ops): return None
+  if len(ops)>80 or not 1 <= sum(u.op is Ops.REDUCE for u in ops) <= 2: return None
+  if any(u.op is Ops.STAGE and (u.arg is None or not u.arg.removable) for u in ops): return None
+  val = graph_rewrite(store.src[1], pm_stage_to_store, ctx=0, bottom_up=True)
+  reds = [u for u in val.toposort() if u.op is Ops.REDUCE]
+  if any(u.op is Ops.STAGE or u.op is Ops.CAST and u.dtype.itemsize>4 for u in val.toposort()): return None
+  if not 1 <= len(reds) <= 2 or any(len(r.src)!=2 or r.arg not in ((Ops.ADD,0),(Ops.MAX,0)) for r in reds): return None
+  if len(val.toposort()) > 48 or any(u.dtype not in (dtypes.float,dtypes.half,dtypes.bfloat16) for u in reds): return None
+  # Every load must be indexed by exactly the current row and its own column, or a column-only weight.
+  full: set[UOp] = set()
+  weights: set[UOp] = set()
+  for root,c in [(val,col)]+[(r.src[0],r.src[1]) for r in reds]:
+    if c.op is not Ops.RANGE or c.src[0] is not col.src[0]: return None
+    if set(root.ranges) != {*rows,c}: return None
+    loads = [u for u in root.toposort(gate=lambda u:u.op is not Ops.REDUCE) if u.op is Ops.INDEX]
+    if not loads or any(len(i.src)!=2 or i.src[0].op is not Ops.EXTERN or i.src[1] not in (at(c),c) for i in loads): return None
+    if not any(i.src[1] is at(c) for i in loads): return None
+    for i in loads: (full if i.src[1] is at(c) else weights).add(i.src[0])
+  if len(full)>1+int(not rows) or len(weights)>1 or any(b.dtype not in (dtypes.float,dtypes.half,dtypes.bfloat16) for b in full|weights): return None
+  if any(u.op not in (Ops.ADD,Ops.MUL,Ops.CAST,Ops.EXP2,Ops.RECIP,Ops.SQRT,Ops.CONST,Ops.REDUCE,Ops.INDEX)
+         for u in val.toposort(gate=lambda u:u.op is not Ops.INDEX) if u.op is not Ops.RANGE): return None
+  # One block per row, four contiguous elements per strip and at most 56 values per thread.
+  if dev in ('CUDA','METAL'):
+    threads = 512 if dev=='CUDA' and not rows and width>=4096 and width%2048==0 and len(reds)==1 else 256
+    lane, warp = UOp.range(32,0,AxisType.LOCAL), UOp.range(threads//32,1,AxisType.LOCAL)
+    vec = UOp.range(width//threads,2,AxisType.UPCAST)
+    idx = vec//4*(4*threads) + (warp*32+lane)*4 + vec%4
+    subs = {col:idx, **{r:r.replace(arg=(AxisType.GLOBAL,0)) for r in rows}}
+    for r in reds:
+      part = r.src[0].substitute({**subs,r.src[1]:idx})
+      subs[r] = part.reduce(vec,lane,warp,arg=r.arg)
+    # Evaluate row rsqrt with a single fp16 rounding instead of rounding both sqrt and its reciprocal.
+    store = store.replace(src=(store.src[0],val)).substitute(subs)
+    store = store.substitute({u:u.src[0].src[0].cast(dtypes.float).alu(Ops.SQRT).alu(Ops.RECIP).cast(u.dtype) for u in store.toposort()
+                              if u.op is Ops.RECIP and u.dtype==dtypes.half and u.src[0].op is Ops.SQRT and vec not in u.ranges})
+  else: store = store.replace(src=(store.src[0],val))
+  if (k:=split_kernel(store)) is None: return None
+  return dst.after(k.replace(src=(k.src[0].replace(arg=KernelInfo(name="fused_row",optimized=True)),*k.src[1:]))).sink()
+
 @rewrite_group(new_ctx=False)
 def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_insert_stages, ctx=count_uses(tsink), bottom_up=True, name="insert stages")
@@ -195,6 +254,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
+  if FUSE_ROW and (fused:=fuse_row(tsink)) is not None: return fused
   tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
