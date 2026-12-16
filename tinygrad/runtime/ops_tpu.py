@@ -1,5 +1,5 @@
 from __future__ import annotations
-import weakref, ctypes, glob, math, time
+import weakref, ctypes, glob, math, time, contextlib
 from typing import Any, NamedTuple
 from tinygrad.helpers import getenv, NO_MEMORY_PLANNER
 from tinygrad.device import Compiled, Allocator, Program, BufferSpec, BufferStorage
@@ -9,9 +9,8 @@ from tinygrad.runtime.autogen import pjrt as P
 PT = {'i1':1, 'i8':2, 'i16':3, 'i32':4, 'i64':5, 'ui8':6, 'ui16':7, 'ui32':8, 'ui64':9, 'f16':10, 'f32':11, 'bf16':13}  # PJRT_Buffer_Type
 SZ = {'i1':1, 'i8':1, 'i16':2, 'i32':4, 'i64':8, 'ui8':1, 'ui16':2, 'ui32':4, 'ui64':8, 'f16':2, 'f32':4, 'bf16':2}
 OPTS = bytes.fromhex("1a0f08ffffffffffffffffff0120012801")  # CompileOptionsProto{build_options{device_ordinal=-1,num_replicas=1,num_partitions=1}}
-FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
 
-VP, SZT = ctypes.c_void_p, ctypes.c_size_t
+VP, SZT, FN = ctypes.c_void_p, ctypes.c_size_t, ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
 class MLT(ctypes.Structure): _fields_ = [("struct_size", SZT), ("ext", VP), ("m2m", VP), ("m2m_n", SZT), ("td", VP), ("tds", VP), ("nt", SZT)]
 class MemLayout(ctypes.Structure): _fields_ = [("struct_size", SZT), ("ext", VP), ("tiled", MLT), ("type", ctypes.c_int)]  # union elided by autogen
 
@@ -20,8 +19,7 @@ class PJRT:  # the PJRT C API of libtpu.so straight through ctypes: no JAX, no X
     path = path or getenv("TPU_LIBRARY_PATH", "") or next(iter(glob.glob("/opt/libtpu_pip/libtpu/libtpu.so") +
                                                             glob.glob("/usr/**/libtpu.so", recursive=True)), "")
     lib = ctypes.CDLL(path); lib.GetPjrtApi.restype = ctypes.c_void_p; self.api = P.PJRT_Api.from_address(lib.GetPjrtApi())  # noqa: E702
-    try: self.call("PJRT_Plugin_Initialize", P.PJRT_Plugin_Initialize_Args)
-    except RuntimeError: pass
+    with contextlib.suppress(RuntimeError): self.call("PJRT_Plugin_Initialize", P.PJRT_Plugin_Initialize_Args)
     self.client = self.call("PJRT_Client_Create", P.PJRT_Client_Create_Args).client
     devs = self.call("PJRT_Client_AddressableDevices", P.PJRT_Client_AddressableDevices_Args, client=self.client).addressable_devices
     self.dev = ctypes.cast(devs, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -49,13 +47,12 @@ class PJRT:  # the PJRT C API of libtpu.so straight through ctypes: no JAX, no X
     lay.struct_size, lay.tiled.struct_size, lay.type = ctypes.sizeof(MemLayout), ctypes.sizeof(MLT), 0
     lay.tiled.m2m, lay.tiled.m2m_n = ctypes.addressof(m2m), rank
     self.wait(self.call("PJRT_Buffer_ToHostBuffer", P.PJRT_Buffer_ToHostBuffer_Args, src=h, host_layout=ctypes.addressof(lay),
-                        dst=ctypes.addressof(out), dst_size=nbytes).event)
-    return bytes(out)
+                        dst=ctypes.addressof(out), dst_size=nbytes).event); return bytes(out)  # noqa: E702
   def free(self, h): self.call("PJRT_Buffer_Destroy", P.PJRT_Buffer_Destroy_Args, buffer=h)
   def compile(self, text:str):
     code, fmt, ob = text.encode(), b"mlir", ctypes.create_string_buffer(OPTS, len(OPTS))
-    prog = P.PJRT_Program(); prog.struct_size = ctypes.sizeof(prog)  # noqa: E702
-    cb, fb = ctypes.create_string_buffer(code, len(code)), ctypes.create_string_buffer(fmt)
+    prog, cb, fb = P.PJRT_Program(), ctypes.create_string_buffer(code, len(code)), ctypes.create_string_buffer(fmt)
+    prog.struct_size = ctypes.sizeof(prog)
     prog.code, prog.code_size, prog.format, prog.format_size = ctypes.addressof(cb), len(code), ctypes.addressof(fb), len(fmt)
     return self.call("PJRT_Client_Compile", P.PJRT_Client_Compile_Args, client=self.client, program=ctypes.addressof(prog),
                      compile_options=ctypes.addressof(ob), compile_options_size=len(OPTS)).executable
@@ -65,8 +62,7 @@ class PJRT:  # the PJRT C API of libtpu.so straight through ctypes: no JAX, no X
     eo = P.PJRT_ExecuteOptions(); eo.struct_size = ctypes.sizeof(eo)  # noqa: E702
     self.call("PJRT_LoadedExecutable_Execute", P.PJRT_LoadedExecutable_Execute_Args, executable=exe, options=ctypes.addressof(eo),
               argument_lists=ctypes.addressof(argl), num_devices=1, num_args=len(args), output_lists=ctypes.addressof(outl),
-              device_complete_events=ctypes.addressof(ev))
-    return list(outs), ev[0]
+              device_complete_events=ctypes.addressof(ev)); return list(outs), ev[0]  # noqa: E702
 
 class TPUBuf:  # raw host bytes until a kernel says what dtype and shape they are, then a PJRT device buffer (outputs stay on device until read)
   h:Any; ty:str|None; dims:Any  # noqa: E702
@@ -118,11 +114,9 @@ class TPUDevice(Compiled):
   def helper(self, h, ty:str, src:tuple, dst:tuple, sl:tuple|None=None):  # cached on-device reshape (and slice) executable
     T, n = lambda d: f"tensor<{'x'.join(map(str, d))}x{ty}>", math.prod(src); i, j = sl or (0, n); f = (j-i,)  # noqa: E702
     if (key:=(ty, src, dst, sl)) not in self.helpers:
-      self.helpers[key] = self.pjrt.compile(f"""module @h {{ func.func public @main(%x: {T(src)}) -> {T(dst)} {{
-      %f = stablehlo.reshape %x : ({T(src)}) -> {T((n,))}
-      %s = stablehlo.slice %f [{i}:{j}] : ({T((n,))}) -> {T(f)}
-      %v = stablehlo.reshape %s : ({T(f)}) -> {T(dst)}
-      return %v : {T(dst)} }} }}""")
+      self.helpers[key] = self.pjrt.compile(f"module @h {{ func.func public @main(%x: {T(src)}) -> {T(dst)} {{\n"
+        f"      %f = stablehlo.reshape %x : ({T(src)}) -> {T((n,))}\n      %s = stablehlo.slice %f [{i}:{j}] : ({T((n,))}) -> {T(f)}\n"
+        f"      %v = stablehlo.reshape %s : ({T(f)}) -> {T(dst)}\n      return %v : {T(dst)} }} }}")
     (out,), ev = self.pjrt.execute(self.helpers[key], [h], 1); self.pending.append(ev); return out  # noqa: E702
   def shaped(self, b:TPUBuf, ty:str, dims:tuple):
     if b.h is None: b.h, b.ty, b.dims = self.pjrt.h2d(bytes(b.raw), ty, dims), ty, dims

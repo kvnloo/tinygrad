@@ -12,23 +12,19 @@ from tinygrad.renderer import Renderer
 # Tensor-level renderer: a kernel AST (RANGE/INDEX/REDUCE/STORE, before codegen) becomes ONE StableHLO function. Every value is a tensor over the
 # RANGEs it depends on (sorted by id); binary ops broadcast on demand, REDUCE(ADD, MUL(a,b)) becomes stablehlo.dot_general (the MXU), INDEX with
 # an affine contiguous index becomes reshape+transpose, anything else a gather.
-TY = {'f32':'f32','bf16':'bf16','f16':'f16','i32':'i32','i64':'i64','i16':'i16','i8':'i8','u8':'ui8','u16':'ui16','u32':'ui32','u64':'ui64',
-      'bool':'i1','weakint':'i32','weakfloat':'f32'}
+TY = {k:k for k in 'f32 bf16 f16 i32 i64 i16 i8'.split()} | {f'u{b}':f'ui{b}' for b in (8,16,32,64)} | {'bool':'i1','weakint':'i32','weakfloat':'f32'}
 BIN = {Ops.ADD:'add', Ops.MUL:'multiply', Ops.SUB:'subtract', Ops.MAX:'maximum', Ops.FDIV:'divide', Ops.TRUNCDIV:'divide', Ops.DIV:'divide',
        Ops.TRUNCMOD:'remainder', Ops.MOD:'remainder', Ops.XOR:'xor', Ops.OR:'or', Ops.AND:'and', Ops.SHL:'shift_left', Ops.POW:'power'}
-CMP = {Ops.CMPLT:'LT', Ops.CMPNE:'NE', Ops.CMPEQ:'EQ'}
-UN = {Ops.NEG:'negate', Ops.SQRT:'sqrt', Ops.SIN:'sine'}
+CMP, UN = {Ops.CMPLT:'LT', Ops.CMPNE:'NE', Ops.CMPEQ:'EQ'}, {Ops.NEG:'negate', Ops.SQRT:'sqrt', Ops.SIN:'sine'}
 def ty(dt:DType) -> str: return TY[dt.name]
 def isf(dt:DType) -> bool: return dt.name in ('f32', 'bf16', 'f16', 'weakfloat')
 def ixs(axes:tuple, rs) -> str: return ", ".join(str(axes.index(r)) for r in rs)  # positions of rs within axes
 def cmpdir(d:str) -> str: return f"comparison_direction = #stablehlo<comparison_direction {d}>"
-LN2 = math.log(2)
 class V(NamedTuple): n:str; a:tuple; d:DType; c:Any=None  # ssa name, axes (RANGE uops sorted by id), dtype, python value if constant  # noqa: E702
 
 def lit(v, dt:DType) -> str:
   if dt.name == 'bool': return 'true' if v else 'false'
-  if dt == dtypes.weakint: return str(dtypes.int32.const(v))
-  if not isf(dt): return str(int(dt.const(v)))
+  if not isf(dt): return str(dtypes.int32.const(v)) if dt == dtypes.weakint else str(int(dt.const(v)))
   try: b = struct.unpack('<I', struct.pack('<f', float(v)))[0]
   except OverflowError: b = 0x7F800000 if v > 0 else 0xFF800000
   if dt.name == 'bf16': return f"0x{(b + 0x7FFF + ((b >> 16) & 1)) >> 16 & 0xFFFF if (b & 0x7F800000) != 0x7F800000 else b >> 16:04X}"
@@ -37,14 +33,12 @@ def lit(v, dt:DType) -> str:
   return f"0x{b:08X}"
 
 class Lower:
-  L:list[str]; memo:dict[UOp, V]; pd:dict[int, set]  # noqa: E702
-  def __init__(s, sink:UOp): s.sink, s.L, s.n, s.memo, s.pd = sink, [], 0, {}, {}
+  def __init__(s, sink:UOp): s.sink, s.L, s.memo, s.pd = sink, list[str](), dict[UOp, V](), dict[int, set]()
   def pt(s, slot, dims) -> str: s.pd.setdefault(slot, set()).add(dims); return f"@P{slot}@"  # param type, fixed once every load is seen  # noqa: E702
   def T(s, a, d) -> str: return "tensor<" + "x".join([str(r.src[0].arg) for r in a] + [ty(d)]) + ">"
   def op(s, name, args, tin, tout, attrs="", region="") -> str:
-    s.n += 1; nm = f"%v{s.n}"  # noqa: E702
-    s.L.append(f'  {nm} = "stablehlo.{name}"({", ".join(args)}) {region}{"{"+attrs+"}" if attrs else ""} : ({", ".join(tin)}) -> {tout}')
-    return nm
+    s.L.append(f'  %v{len(s.L)+1} = "stablehlo.{name}"({", ".join(args)}) {region}{"{"+attrs+"}" if attrs else ""} : ({", ".join(tin)}) -> {tout}')
+    return f"%v{len(s.L)}"
   def const(s, val, dt) -> V: return V(s.op('constant', [], [], t:=f"tensor<{ty(dt)}>", f"value = dense<{lit(val, dt)}> : {t}"), (), dt, val)
   def lift(s, v:V, a:tuple, dt=None) -> str:
     dt = dt or v.d
@@ -61,16 +55,13 @@ class Lower:
     return V(s.op('transpose', [v.n], [s.T(v.a, v.d)], s.T(order, v.d), f"permutation = array<i64: {ixs(v.a, order)}>"), order, v.d)
   def aff(s, u) -> dict|None:  # affine decomposition {RANGE: coeff, None: const}
     if u.is_invalid: return None
-    if u.op is Ops.CONST: return {None: int(u.arg)}
-    if u.op is Ops.RANGE: return {u: 1}
+    if u.op in (Ops.CONST, Ops.RANGE): return {None: int(u.arg)} if u.op is Ops.CONST else {u: 1}
     if u.op in (Ops.ADD, Ops.MUL) and (a:=s.aff(u.src[0])) is not None and (b:=s.aff(u.src[1])) is not None:
       if u.op is Ops.ADD: return {k: a.get(k, 0) + b.get(k, 0) for k in {*a, *b}}
-      for x, y in ((a, b), (b, a)):
-        if set(x) <= {None}: return {k: x.get(None, 0) * c for k, c in y.items()}
+      return next(({k: x.get(None, 0) * c for k, c in y.items()} for x, y in ((a, b), (b, a)) if set(x) <= {None}), None)
     return None
   def order(s, idx, numel) -> list|None:  # ranges in stride order if idx is a contiguous row-major tiling of numel elements
-    a = s.aff(idx)
-    if a is None or a.get(None, 0) != 0: return None
+    if (a:=s.aff(idx)) is None or a.get(None, 0) != 0: return None
     ts = sorted(((c, r) for r, c in a.items() if r is not None and c != 0), key=lambda t: -t[0]); stride = 1  # noqa: E702
     for c, r in reversed(ts):
       if c != stride: return None
@@ -81,8 +72,7 @@ class Lower:
     if u.is_invalid: raise NotImplementedError("unresolved invalid index")
     if u.op is Ops.CONST: return s.const(float(u.arg) if isf(u.dtype) else u.arg, u.dtype)
     if u.op is Ops.RANGE: return V(s.op('iota', [], [], s.T((u,), u.dtype), "iota_dimension = 0 : i64"), (u,), u.dtype)
-    if u.op is Ops.INDEX: return s.load(u)
-    if u.op is Ops.REDUCE: return s.reduce(u)
+    if (f:={Ops.INDEX: s.load, Ops.REDUCE: s.reduce}.get(u.op)): return f(u)
     if u.op is Ops.CAST: xv = s.ev(u.src[0]); return V(s.lift(xv, xv.a, u.dtype), xv.a, u.dtype)  # noqa: E702
     if u.op is Ops.BITCAST: xv = s.ev(u.src[0]); return V(s.op('bitcast_convert', [xv.n], [s.T(xv.a, xv.d)], s.T(xv.a, u.dtype)), xv.a, u.dtype)  # noqa: E702
     if u.op is Ops.POW and u.dtype in dtypes.ints: return s.ev(cast(UOp, xpow_int(u.src[0], u.src[1], u.dtype)))
@@ -92,8 +82,7 @@ class Lower:
       td = next((x.d for x in xs if x.d.name not in ('weakint', 'weakfloat')), xs[0].d); cins = [s.lift(x, a, td) for x in xs]  # noqa: E702
       return V(s.op('compare', cins, [s.T(a, td)]*2, s.T(a, u.dtype), cmpdir(CMP[u.op])), a, u.dtype)
     if u.op is Ops.WHERE:
-      c, x, y = s.lift(xs[0], a), s.lift(xs[1], a, u.dtype), s.lift(xs[2], a, u.dtype)
-      return V(s.op('select', [c, x, y], [s.T(a, xs[0].d), t, t], t), a, u.dtype)
+      return V(s.op('select', [s.lift(xs[0], a), s.lift(xs[1], a, u.dtype), s.lift(xs[2], a, u.dtype)], [s.T(a, xs[0].d), t, t], t), a, u.dtype)
     def ins() -> list[str]: return [s.lift(x, a, u.dtype) for x in xs]
     if u.op in BIN: return V(s.op(BIN[u.op], ins(), [t]*2, t), a, u.dtype)
     if u.op is Ops.SHR: return V(s.op('shift_right_logical' if u.dtype.name[0] == 'u' else 'shift_right_arithmetic', ins(), [t]*2, t), a, u.dtype)
@@ -102,8 +91,9 @@ class Lower:
     def k(v) -> str: return s.lift(s.const(v, u.dtype), a)
     if u.op in UN: return V(s.op(UN[u.op], [x], [t], t), a, u.dtype)
     if u.op is Ops.RECIP: return V(s.op('divide', [k(1.0), x], [t]*2, t), a, u.dtype)
-    if u.op is Ops.EXP2: return V(s.op('exponential', [s.op('multiply', [x, k(LN2)], [t]*2, t)], [t], t), a, u.dtype)  # no native exp2 in StableHLO
-    if u.op is Ops.LOG2: return V(s.op('multiply', [s.op('log', [x], [t], t), k(1/LN2)], [t]*2, t), a, u.dtype)
+    # no native exp2 in StableHLO
+    if u.op is Ops.EXP2: return V(s.op('exponential', [s.op('multiply', [x, k(math.log(2))], [t]*2, t)], [t], t), a, u.dtype)
+    if u.op is Ops.LOG2: return V(s.op('multiply', [s.op('log', [x], [t], t), k(1/math.log(2))], [t]*2, t), a, u.dtype)
     if u.op is Ops.TRUNC:  # round toward zero
       neg, tb = s.op('compare', [x, k(0.0)], [t]*2, s.T(a, dtypes.bool), cmpdir('LT')), s.T(a, dtypes.bool)
       return V(s.op('select', [neg, s.op('ceil', [x], [t], t), s.op('floor', [x], [t], t)], [tb, t, t], t), a, u.dtype)
@@ -112,8 +102,7 @@ class Lower:
     p, idx = u.src[0], u.src[1]; n = p.src[0].arg; pv = V(f"%p{p.arg.slot}", (), p.dtype)  # noqa: E702
     # The pre-codegen AST encodes padding as WHERE(valid, address, Invalid), sometimes inside address arithmetic.
     if any(v.is_invalid for v in idx.get_idx().backward_slice): idx = graph_rewrite(idx, symbolic, name="lift gates")
-    valid = idx.get_valid() & u.src[2] if len(u.src) > 2 else idx.get_valid()
-    if valid.op is Ops.CONST and not valid.arg: return s.const(0, p.dtype)
+    if (valid:=idx.get_valid() & u.src[2] if len(u.src) > 2 else idx.get_valid()).op is Ops.CONST and not valid.arg: return s.const(0, p.dtype)
     idx, gate = idx.get_idx(), None if valid.op is Ops.CONST else s.ev(valid); o = s.order(idx, n) if gate is None else None  # noqa: E702
     T1 = s.pt(p.arg.slot, tuple(r.src[0].arg for r in o) if o else None)  # contiguous loads take the param in their own (tiled) shape
     if o is not None:  # an empty order is a scalar: s.T((), dt) is tensor<dt>
@@ -133,8 +122,7 @@ class Lower:
     # Fast matmul contracts before the narrow product rounds. Exact mode preserves the explicit product cast.
     if op is Ops.ADD and u.dtype == dtypes.float32 and widening(v) and not TPU_EXACT.value: v = v.src[0]
     if op is Ops.ADD and v.op is Ops.MUL and isf(v.dtype) and isf(u.dtype):
-      xu, yu = v.src
-      if widening(xu) and widening(yu) and xu.src[0].dtype == yu.src[0].dtype: xu, yu = xu.src[0], yu.src[0]
+      xu, yu = (x.src[0] for x in v.src) if all(map(widening, v.src)) and v.src[0].src[0].dtype == v.src[1].src[0].dtype else v.src
       A, B = s.ev(xu), s.ev(yu)
       if isf(A.d) and isf(B.d) and A.a and B.a and ty(A.d) == ty(B.d) and set(rr) <= set(A.a) & set(B.a):
         con = tuple(sorted(rr, key=lambda r: r.arg[1])); bat = tuple(r for r in A.a if r in B.a and r not in con)  # noqa: E702
@@ -143,10 +131,9 @@ class Lower:
         # v6e DEFAULT loses FP16 mantissa bits. Keep the FP16 rounding, then use a wide dot.
         if A.d == dtypes.float16 and u.dtype == dtypes.float32: A, B = (V(s.lift(t, t.a, dtypes.float32), t.a, dtypes.float32) for t in (A,B))
         if A.d.name != "f32": pr = "DEFAULT"
+        dn = ", ".join(f"{h}_{k}_dimensions = [{ixs(X.a, rs)}]" for k,rs in (("batching",bat),("contracting",con)) for h,X in (("lhs",A),("rhs",B)))
         d = s.op('dot_general', [A.n, B.n], [s.T(A.a, A.d), s.T(B.a, B.d)], s.T(o, u.dtype),
-                 f"dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [{ixs(A.a, bat)}], rhs_batching_dimensions = [{ixs(B.a, bat)}], "
-                 f"lhs_contracting_dimensions = [{ixs(A.a, con)}], rhs_contracting_dimensions = [{ixs(B.a, con)}]>, "
-                 f"precision_config = [#stablehlo<precision {pr}>, #stablehlo<precision {pr}>]")
+                 f"dot_dimension_numbers = #stablehlo.dot<{dn}>, precision_config = [#stablehlo<precision {pr}>, #stablehlo<precision {pr}>]")
         return s.perm(V(d, o, u.dtype), s.ax(V('', o, dtypes.void)))
     if op is Ops.ADD and widening(v) and v.src[0].op is Ops.MUL and TPU_EXACT.value:
       # XLA may fold a narrow multiply followed by a convert into a wide multiply. Round the exact wide product explicitly before accumulation.
@@ -156,12 +143,11 @@ class Lower:
       x = V(s.op("reduce_precision", [wide], [ty32], ty32, f"exponent_bits = {eb} : i32, mantissa_bits = {mb} : i32"), axes, dtypes.float32)
     else: x = s.ev(u.src[0])
     a = s.ax(x, V('', tuple(rr), dtypes.void)); out = tuple(r for r in a if r not in rr); t, to = s.T((), u.dtype), s.T(out, u.dtype)  # noqa: E702
-    bl = u.dtype == dtypes.bool  # bool sum/max is any (or, false), bool prod is all (and, true)
-    init = s.const(op is Ops.MUL if bl else identity_element(op, u.dtype), u.dtype).n
+    # bool sum/max is any (or, false), bool prod is all (and, true)
+    init = s.const(op is Ops.MUL if (bl:=u.dtype == dtypes.bool) else identity_element(op, u.dtype), u.dtype).n
     f = ('and' if op is Ops.MUL else 'or') if bl else {Ops.ADD:'add', Ops.MUL:'multiply', Ops.MAX:'maximum'}[op]
-    reg = (f'({{\n  ^bb0(%ra: {t}, %rb: {t}):\n    %rs = "stablehlo.{f}"(%ra, %rb) : ({t}, {t}) -> {t}\n'
-           f'    "stablehlo.return"(%rs) : ({t}) -> ()\n  }}) ')
-    return V(s.op('reduce', [s.lift(x, a, u.dtype), init], [s.T(a, u.dtype), t], to, f"dimensions = array<i64: {ixs(a, rr)}>", reg), out, u.dtype)
+    rg=f'({{\n  ^bb0(%ra: {t}, %rb: {t}):\n    %rs = "stablehlo.{f}"(%ra, %rb) : ({t}, {t}) -> {t}\n    "stablehlo.return"(%rs) : ({t}) -> ()\n  }}) '
+    return V(s.op('reduce', [s.lift(x, a, u.dtype), init], [s.T(a, u.dtype), t], to, f"dimensions = array<i64: {ixs(a, rr)}>", rg), out, u.dtype)
 
 def lower(sink:UOp) -> str:
   sink = graph_rewrite(sink, sym, name="stablehlo sym")  # lift validity and fold like codegen does (x*recip(1+x) -> 1-recip(1+x): no inf*0)
@@ -170,8 +156,7 @@ def lower(sink:UOp) -> str:
   for st in sorted(sts, key=lambda st: st.src[0].src[0].arg.slot):
     p = st.src[0].src[0]; rr = tuple(sorted(ends.get(st, ()), key=lambda r: r.arg[1])); n = p.src[0].arg; v = lw.ev(st.src[1])  # noqa: E702
     assert set(v.a) <= set(rr), "STORE value depends on ranges outside its END"
-    o = lw.order(st.src[0].src[1], n)
-    if o is None: raise NotImplementedError("StableHLO renderer: non-contiguous STORE")
+    if (o:=lw.order(st.src[0].src[1], n)) is None: raise NotImplementedError("StableHLO renderer: non-contiguous STORE")
     v = V(lw.lift(v, rr, p.dtype), rr, p.dtype); v = lw.perm(v, tuple(o)); outs.append((p, st))  # noqa: E702
     if o: dims[p.arg.slot] = tuple(r.src[0].arg for r in o); vals.append(v.n)  # stay in the store shape: no relayout copy  # noqa: E702
     else: vals.append(lw.op('reshape', [v.n], [lw.T(v.a, v.d)], f"tensor<{n}x{ty(p.dtype)}>"))
