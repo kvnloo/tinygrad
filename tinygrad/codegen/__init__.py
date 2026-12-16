@@ -1,6 +1,7 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
+from tinygrad.helpers import W3A, MV_MAX_BATCH, MV_REUSE
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
@@ -521,7 +522,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   return prg
 
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
-to_program_config = (NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
+to_program_config = (W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
                      DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
@@ -707,8 +708,38 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
   else: return None
   return c.replace(src=(view,)+c.src[1:]) if c.op in {Ops.COPY, Ops.STORE} else view
 
+def bitcast_to_view(ctx:tuple[dict[UOp, int], set[UOp]], bc:UOp):
+  """a size-changing BITCAST of a contiguous range of a buffer (a GGUF tensor in its file) is a view of that range in the new dtype.
+  Left as a value it is expanded to one load per narrow element plus shifts, which kernels can't vectorize."""
+  if bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
+  if not W3A: return None
+  # the view must start on an element of the new dtype
+  if (cv := bc.contiguous_view()) is None or cv[0].op not in {Ops.BUFFER, Ops.EXTERN} or (cv[1]*cv[0].element_size()) % bc.dtype.itemsize: return None
+  return contiguous_mops_to_view(ctx, bc, bc)
+
+def hoist_param_bitcasts(ctx:tuple[dict[UOp, int], set[UOp]], call:UOp):
+  """a callee param read only through one size-changing BITCAST (bytes of a GGUF tensor passed into a function) is bitcast at the call
+  instead, so a caller arg that's a contiguous range of a buffer becomes a view in the new dtype (bitcast_to_view)"""
+  body, args = call.src[0], call.src[1:]
+  users: dict[UOp, list[UOp]] = {}
+  for u in body.toposort():
+    for s in u.src:
+      if s.op is Ops.PARAM: users.setdefault(s, []).append(u)
+  subs: dict[UOp, UOp] = {}
+  new_args = list(args)
+  for p, us in users.items():
+    if not (p.addrspace is AddrSpace.GLOBAL and 0 <= p.arg.slot < len(args) and all(u.op is Ops.BITCAST and u.dtype == us[0].dtype for u in us)):
+      continue
+    if (bc := us[0]).dtype.itemsize == p.dtype.itemsize or len(bc.shape) != 1 or (arg := args[p.arg.slot]).shape != p.shape: continue
+    if (view := bitcast_to_view(ctx, arg.bitcast(bc.dtype))) is None: continue
+    new_args[p.arg.slot] = view
+    subs.update({u:UOp.param(p.arg.slot, bc.dtype, bc.shape, p.device, name=p.arg.name) for u in us})
+  return call.replace(src=(body.substitute(subs, walk=True), *new_args)) if subs else None
+
 # NOTE: scheduling rewrites belong in prepare; only storage/interface normalization belongs here.
 pm_contiguous_views = PatternMatcher([
+  (UPat(Ops.BITCAST, name="bc"), bitcast_to_view),
+  (UPat(Ops.CALL, name="call"), hoist_param_bitcasts),
   # fold MOPS+BITCAST over BUFFER into SHRINK when movement ops collapse to contiguous range
   (UPat((Ops.COPY, Ops.STAGE), src=(UPat(GroupOp.Movement|{Ops.BITCAST}, name="src"),), allow_any_len=True, name="c"), contiguous_mops_to_view),
   (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, name="src"), UPat()), name="c", allow_any_len=True), contiguous_mops_to_view),
@@ -721,7 +752,10 @@ def create_linear(fn:UOp) -> UOp:
   views: dict[UOp, int] = {}
   written = {u.src[0].storage_base for u in fn.backward_slice if u.op is Ops.STORE}
   fn = graph_rewrite(fn, pm_contiguous_views, ctx=(views, written), name="contiguous views")
-  fn = fn.substitute({v:v.param_like(i) for v,i in views.items()}, walk=True, name="views to params")
+  # a view off the 16 byte alignment of the widest vector load gets element (or narrower) loads only. not the exact offset alignment:
+  # views at different offsets then share one schedule
+  fn = fn.substitute({v:v.param_like(i, align=min(o & -o, v.dtype.itemsize) if (o := v.buffer_view[1]) % 16 else None)
+                      for v,i in views.items()}, walk=True, name="views to params")
   linear_call = graph_rewrite(fn.call(*views, precompile=True), pm_schedule, name="schedule to linear", enter_calls=True)
 
   # this recursively resolves the linear_call, storage stays unbound until link
