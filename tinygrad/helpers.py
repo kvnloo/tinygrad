@@ -293,6 +293,8 @@ CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
+GGUF_Q8_SCHEDULE = ContextVar("GGUF_Q8_SCHEDULE", 0)
+GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_ALIGNED", 0)
 W3A = ContextVar("W3A", 0)
 MV_REUSE = ContextVar("MV_REUSE", 8)
 MV_MAX_BATCH = ContextVar("MV_MAX_BATCH", -1)

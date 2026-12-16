@@ -4,7 +4,7 @@ from typing import Any, Callable
 from tinygrad.tensor import Tensor
 from tinygrad.device import Device
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import prod, round_up
+from tinygrad.helpers import GGUF_Q8_ALIGNED, prod, round_up
 from tinygrad.nn.state import TensorIO
 from tinygrad.uop.ops import Ops, UOp
 
@@ -271,10 +271,12 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
   Loads the parsed `entries` on `devices`: a tensor in `shard_map` is sharded on the given axis, the others are copied to every device.
   A tensor in `repeats` is first cut into `len(devices)//repeats` row blocks that are each repeated `repeats` times.
   """
+  split:dict[str, tuple[Tensor, Tensor]] = {}
+  if not devices: raise ValueError("empty device list")
   n, packed, shard_map = len(devices), {}, shard_map or {}
   for name, r in (repeats or {}).items():
     data, shape, typ = entries[name]
-    if n % r or shape[0] % (n//r): raise ValueError(f"{name}: can't repeat {shape} {r} times over {n} devices")
+    if r <= 0 or n % r or shape[0] % (n//r): raise ValueError(f"{name}: can't repeat {shape} {r} times over {n} devices")
     entries[name] = (data.to("CPU").reshape(n//r, -1).repeat_interleave(r, 0).flatten(), (shape[0]*r, *shape[1:]), typ)
   for name, (data, shape, typ) in entries.items():
     if (axis:=shard_map.get(name)) is None: packed[name] = data.shard(devices)
@@ -283,11 +285,25 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
         raise ValueError(f"{name}: can't split {shape} on axis {axis} over {n} devices")
       parts = (data.to("CPU") if prod(shape[:axis]) > 1 else data).reshape(*shape[:axis], n, -1)
       packed[name] = parts.permute(axis, *range(axis), axis+1).shard(devices, 0)
+    if GGUF_Q8_ALIGNED and typ == 8:
+      if not shape or min(shape) <= 0 or shape[-1]%32 or data.numel() != prod(shape)//32*34 or data.dtype != dtypes.uint8:
+        raise ValueError(f"{name}: malformed Q8_0 blocks")
+      # Copy an odd-offset source before interpreting its two-byte scales.
+      raw = packed.pop(name)
+      if (offset:=data.uop.contiguous_view_offset()) is None or offset%2: raw = raw.clone()
+      blocks = raw.realize().reshape((-1,34) if axis is None else (n,-1,34))
+      scales = blocks[..., :2].contiguous().bitcast(dtypes.float16)
+      values = blocks[..., 2:].bitcast(dtypes.int8).contiguous()
+      Tensor.realize(scales, values)
+      split[name] = scales, values
   # TODO: shard copies the full tensor to every device
   for t in packed.values(): t.realize()
   for d in devices: Device[d].allocator.free_cache()
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
-    decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
+    if name in split:
+      scales, values = split[name]
+      decoded = scales.float() * values
+    else: decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)
     local = decoded.reshape(n, *shape[:axis], shape[axis]//n, *shape[axis+1:])
     return local.permute(*range(1, axis+1), 0, *range(axis+1, local.ndim)).reshape(shape)
