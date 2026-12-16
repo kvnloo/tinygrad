@@ -1,4 +1,4 @@
-from typing import Any, Sequence
+from typing import Any, Sequence, Iterator
 import itertools, ctypes, struct, time
 from dataclasses import replace, dataclass
 from collections import defaultdict, Counter
@@ -259,6 +259,30 @@ def enqueue(l:UOp) -> UOp: # the calls of a batch run without the host: a LINEAR
 
 # **** 2. merge
 
+QueueKey = tuple[str, str]
+
+def submit_order(lengths:dict[QueueKey, int], waits:dict[QueueKey, list[tuple[int, int]]],
+                 signals:dict[int, tuple[QueueKey, int]]) -> Iterator[tuple[QueueKey, int, int]]:
+  # A driver can block the submitting thread behind a wait. Prefer a complete producer, shortest first.
+  # For reciprocal waits, submit a prefix ending before the first unresolved wait, then reconsider the remaining queues.
+  start = dict.fromkeys(lengths, 0)
+  pending = dict(lengths)
+  while pending:
+    def limit(q:QueueKey) -> int:
+      for offset, tag in waits.get(q, []):
+        producer, pos = signals[tag]
+        if producer != q and start[producer] <= pos: return offset
+      return lengths[q]
+    ends = {q: limit(q) for q in pending}
+    ready = [q for q in pending if ends[q] == lengths[q]]
+    if ready: q = min(ready, key=lambda k: lengths[k] - start[k])
+    else:
+      q = max(pending, key=lambda k: ends[k] - start[k])
+      if ends[q] <= start[q]: raise RuntimeError("HCQ wait cycle has no runnable producer")
+    yield q, start[q], ends[q]
+    start[q] = ends[q]
+    if start[q] == lengths[q]: del pending[q]
+
 def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
   calls, queue_of = [s.body.src[0] for s in subs], [(s.src[1].device, s.src[1].arg.name) for s in subs]
@@ -280,7 +304,11 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   def slot(dev:str, i:int) -> UOp: return slots[dev].shrink(((2 * i, 2 * i + 2),)) # not a slice: 10x the cost
   def signal(dev:str, queue:str) -> UOp: return slot(dev, queues[dev].index(queue))
   def stamps(dev:str, tag:int) -> tuple[int, ...]: return (st:=len(queues[dev]) + 1 + 2 * tag, st + 1) if profile else ()
-  def waits(on:dict[tuple[str, str], int]) -> list[UOp]: return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
+  waited:dict[QueueKey, list[tuple[int, int]]] = defaultdict(list)
+  writes:dict[int, tuple[QueueKey, int]] = {}
+  def waits(at:QueueKey, on:dict[QueueKey, int]) -> list[UOp]:
+    if on: waited[at].extend((len(lines[at]), tag) for tag in on.values())
+    return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
 
   # another queue: wait for its latest dep
   call_waits = [{queue_of[t]: t for t in sorted(deps[tag]) if queue_of[t] != q} for tag, q in enumerate(queue_of)]
@@ -308,15 +336,17 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
       if any(queue_of[t] == q and t >= barrier for t in deps[tag]): # same queue: a barrier, unless one since the dep covers it
         barrier = tag
         lines[q].append(UOp(Ops.BARRIER))
-      if call_waits[tag]: lines[q] += waits(call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
+      if call_waits[tag]: lines[q] += waits(q, call_waits[tag]) + [UOp(Ops.BARRIER, arg="system")]
       lines[q] += stamp[:1] + list(subs[tag].body.src) + stamp[1:]
-      if tag in signals: lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
-  for dev in queues: lines[closers[dev]] += waits(close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
+      if tag in signals:
+        writes[tag] = q, len(lines[q])
+        lines[q].append(signal(*q).index(0).store(UOp.const(tag + 1, dtypes.u64)))
+  for dev in queues: lines[closers[dev]] += waits(closers[dev], close_waits[dev]) + [timeline(dev).index(0).store(timeline_value(dev) + 1)]
 
-  # the host submits the queues one after another, behind the previous run of this batch
   fence = make_fence(slots, num_queues:={dev: len(qs) for dev, qs in queues.items()})
   submits:list[UOp] = []
-  for q, cmds in lines.items(): submits.append(make_submit(*cmds, q=queue_param(*q), deps=(fence, *submits[-1:])))
+  for q, start, end in submit_order({q: len(cmds) for q, cmds in lines.items()}, waited, writes):
+    submits.append(make_submit(*lines[q][start:end], q=queue_param(*q), deps=(fence, *submits[-1:])))
   sink = UOp.sink(submits[-1], *announce(slots, num_queues, submits[-1]), arg=KernelInfo("hcq_submit", estimates=Estimates(), optimized=True))
 
   # per call metadata
