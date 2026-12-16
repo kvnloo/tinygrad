@@ -50,7 +50,11 @@ def submits(batch:UOp) -> list[UOp]: # the submit calls of a batch sink in order
   while s.op is Ops.AFTER: calls, s = [s.src[0]] + calls, s.src[-1]
   return calls
 def queues(batch:UOp) -> dict[tuple[str, str], list[UOp]]:
-  return {(q.device, q.arg.name): list(c.body.src) for c in submits(batch.body) for q in [c.src[1]]}
+  out:dict[tuple[str, str], list[UOp]] = defaultdict(list)
+  for c in submits(batch.body):
+    q = c.src[1]
+    out[q.device, q.arg.name].extend(c.body.src)
+  return out
 def calls(batch:UOp) -> list[UOp]: return [c for cmds in queues(batch).values() for c in cmds if c.op is Ops.CALL]
 def devices_of(call:UOp) -> set[str]: return {to_tuple(a.device)[0] for a in get_call_arg_uops(call)}
 
@@ -137,6 +141,59 @@ class TestHCQ2Deps(unittest.TestCase):
       self.assertEqual(tracker.access_resources([(b, whole), (b.shrink(((4, 12),)), part)], 1), [0])
       self.assertEqual(tracker.access_resources([(b.shrink(((4, 12),)), True)], 2), [1])
 
+class TestBoundedProgress(unittest.TestCase):
+  a, b, c = ("NULL", "COMPUTE:0"), ("NULL:1", "COPY:0"), ("NULL:2", "COMPUTE:0")
+
+  def replay(self, lengths, waits, signals):
+    # A stalled stream accepts at most two more commands. The host cannot reach another submit if this fills.
+    plan = list(hcq2.submit_order(lengths, waits, signals))
+    for _ in range(2):
+      pc, submitted = dict.fromkeys(lengths, 0), dict.fromkeys(lengths, 0)
+      for q, start, end in plan:
+        self.assertEqual(start, submitted[q])
+        for _ in range(start, end):
+          submitted[q] += 1
+          while True:
+            for k in lengths:
+              if pc[k] == submitted[k]: continue
+              if any(pc[signals[t][0]] <= signals[t][1] for pos, t in waits.get(k, []) if pos == pc[k]): continue
+              pc[k] += 1
+              break
+            else: break
+          self.assertLessEqual(submitted[q] - pc[q], 2)
+      self.assertEqual(pc, lengths)
+      self.assertEqual(submitted, lengths)
+    return [q for q, _, _ in plan]
+
+  def test_cross_device_long_producer_and_ties(self):
+    for producer, consumer in [(16, 4), (8, 8), (80, 90)]:
+      order = self.replay({self.b:consumer, self.a:producer}, {self.b:[(0, 1)]}, {1:(self.a, producer - 1)})
+      self.assertEqual(order, [self.a, self.b])
+
+  def test_shortest_ready_then_stable_tie(self):
+    self.assertEqual(self.replay({self.a:10, self.b:4, self.c:4}, {}, {}), [self.b, self.c, self.a])
+
+  def test_reciprocal_waits_split_without_dropping_commands(self):
+    waits = {self.a:[(5, 2)], self.b:[(0, 1)]}
+    self.assertEqual(self.replay({self.a:80, self.b:80}, waits, {1:(self.a, 4), 2:(self.b, 60)}), [self.a, self.b, self.a])
+
+  def test_impossible_cycle_fails_before_blocking(self):
+    with self.assertRaisesRegex(RuntimeError, "cycle"):
+      self.replay({self.a:10, self.b:10}, {self.a:[(0, 2)], self.b:[(0, 1)]}, {1:(self.a, 4), 2:(self.b, 4)})
+
+  def test_profiled_batch_and_replay(self):
+    with Context(DEV="NULL"):
+      x = chain_input()
+      for profile in (False, True):
+        batch = scheduled(chain(chain(x, 16).to("NULL:1"), 12), profile=profile)[0]
+        self.assertGreater(len(queues(batch)), 1)
+        self.assertEqual(len(calls(batch)), (3 if profile else 1) * len(batch.arg.hcq.kernels))
+        self.assertTrue(all(bool(k[3]) == profile for k in batch.arg.hcq.kernels))
+        for _ in range(2):
+          _, left, times = run(batch)
+          self.assertFalse(any(left.values()))
+          self.assertTrue(all(t == T + 1 for t in times.values()))
+
 class TestHCQ2Schedule(unittest.TestCase):
   def setUp(self):
     self.enterContext(Context(DEV="NULL"))
@@ -201,6 +258,16 @@ class TestHCQ2Schedule(unittest.TestCase):
 
   def test_a_host_kernel_splits_the_batch(self):
     self.assertEqual(len(self.scheduled(((self.x + 1).contiguous().to("PYTHON") + 2).contiguous().to("NULL") + 3)), 2)
+
+  # a driver can block the host once a queue is full: a queue waiting on a queue submitted after it must not be long
+  def test_a_long_producer_is_submitted_before_its_short_consumer(self):
+    order = list(queues(self.batch(chain(self.x, 16).to("NULL:1"))))
+    self.assertLess(order.index(("NULL", "COMPUTE:0")), order.index(("NULL", "COPY:0")))
+
+  def test_a_long_consumer_is_submitted_after_its_short_producer(self):
+    y = Tensor.ones(4, device="NULL:1").contiguous().realize()
+    order = list(queues(self.batch(chain((y + 1).contiguous() + self.x.to("NULL:1"), 16))))
+    self.assertLess(order.index(("NULL", "COPY:0")), order.index(("NULL:1", "COMPUTE:0")))
 
   def test_batches_of_real_workloads_are_well_formed(self):
     t = Tensor.ones(6).contiguous().realize().shard(("NULL", "NULL:1", "NULL:2"), axis=0)
