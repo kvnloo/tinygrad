@@ -82,6 +82,19 @@ def _prepare_jit_inputs(args, kwargs):
     tensors += [t for t in it if t.__class__ is Tensor and not any(t is y for y in tensors)]
   if any(t.uop.is_virtual for t in tensors): raise JitError("JIT inputs must be real buffers; use .clone()")
   if len(unrealized_tensors := [x for x in tensors if not x.uop.is_realized]): Tensor.realize(*unrealized_tensors)
+  if getenv("JIT_INPUT_PREP", 0) and (fast := _plain_inputs(args, kwargs, tensors, names)) is not None: return fast
+  return _input_views(args, kwargs, tensors, names)
+
+def _plain_inputs(args, kwargs, tensors, names):
+  all_args = args + tuple(kwargs.values())
+  if all(t.uop.op is Ops.BUFFER or (t.uop.op is Ops.RESHAPE and t.uop.src[0].op is Ops.BUFFER and all(isinstance(s, int) for s in t.uop.shape))
+         for t in tensors) and all(v.is_bound_var for v in all_args if isinstance(v, UOp)):
+    if len(set(bufs := [t.uop if t.uop.op is Ops.BUFFER else t.uop.src[0] for t in tensors])) != len(bufs): raise JitError("duplicate inputs to JIT")
+    return bufs, {k.expr:i for k,i in dict(v.unbind() for v in all_args if isinstance(v, UOp)).items()}, names, [
+      (b.as_extern(i).reshape(t.uop.shape) if t.uop.op is Ops.RESHAPE else b.as_extern(i), ()) for i, (t, b) in enumerate(zip(tensors, bufs))]
+  return None
+
+def _input_views(args, kwargs, tensors, names):
   # every storage an input reaches is an input slot, the key is each input as a view of its slots
   input_buf_uops = [b for t in tensors for b in _collect_bufs(t.uop)]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
