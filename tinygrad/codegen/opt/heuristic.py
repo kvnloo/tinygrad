@@ -2,27 +2,16 @@ import itertools
 from tinygrad.dtype import dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.late.cta_smem import cta_smem_supported
-from tinygrad.helpers import GGUF_Q8_SCHEDULE
 from tinygrad.helpers import W3A, MV_MAX_BATCH, MV_REUSE, getenv, DEBUG, prod, dedup, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_TILE, TC_CTA_GUARD
+from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, GGUF_Q8_SCHEDULE
 from tinygrad.uop.ops import Ops, GroupOp, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
-# O17 explicit/auto tile table: (up_m, up_n, lo_m, lo_n, min_ctas_a100, min_ctas_l4)
-# After TC (N=8, M=16, K=16): BM = 16*up_m*lo_m, BN = 8*up_n*lo_n, threads = 32*lo_m*lo_n
-_O17_TILE_MAP: dict[str, tuple[int, int, int, int]] = {
-  "128x256_8w": (4, 8, 2, 4), "256x128_8w": (4, 8, 4, 2),
-  "128x128_4w": (4, 8, 2, 2), "128x128_8w": (4, 4, 2, 4),
-  "64x128_4w":  (2, 8, 2, 2), "128x64_4w":  (4, 4, 2, 2),
-  "64x64_4w":   (2, 4, 2, 2), "128x32_2w":  (4, 4, 2, 1),
-}
-
-def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], ku:int, um:int, un:int, lm:int, ln:int) -> Scheduler|None:
+def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], um:int, un:int, lm:int, ln:int) -> Scheduler|None:
   tk, rngs = k.copy(), list(tc_rngs)
   try:
-    up, lo = AxisType.UPCAST, AxisType.LOCAL
-    for idx, size, atype in ((2, ku, up), (1, um, up), (0, un, up), (1, lm, lo), (0, ln, lo)):
+    for idx, size, atype in ((1, um, AxisType.UPCAST), (0, un, AxisType.UPCAST), (1, lm, AxisType.LOCAL), (0, ln, AxisType.LOCAL)):
       if size == 1: continue
       if rngs[idx].src[0].divides(size) is None: raise KernelOptError(f"{size} does not divide axis")
       rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
@@ -30,40 +19,24 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], ku:int, um:int, un:int, lm:int
   return tk
 
 def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
-  ku = TC_CTA_KUP.value  # K upcast: 2 -> K tile 32 per barrier, 1 -> K tile 16 (no partial-sum adds)
-  if TC_CTA_SMEM.value < 3:
-    # O15 exact tile picker (byte-identical)
-    best = None
-    for ln in (4, 2, 1):
-      if (tk:=_try_cta_tile(k, tc_rngs, ku, 4, 4, 2, ln)) is None: continue
-      best = tk
-      if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= 128, False): break
-    # TC_CTA_GUARD >= 5: launch the smaller CTA grid dim fastest (the last global is blockIdx.x), so the CTAs in flight share the tiles of the
-    # larger operand (the weight of a wide projection) through L2 instead of each streaming them from DRAM again
-    if best is not None and TC_CTA_GUARD.value >= 5 and len(g:=best.axes_of(AxisType.GLOBAL)) == 2 and \
-       resolve(best.full_shape[g[1]] > best.full_shape[g[0]], False):
-      try: best.apply_opt(Opt(OptOps.SWAP, g[0], g[1]))
-      except KernelOptError: pass
-    return best
-  # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
-  if (ov:=TC_CTA_TILE.value) and ov in _O17_TILE_MAP:
-    if (tk:=_try_cta_tile(k, tc_rngs, ku, *_O17_TILE_MAP[ov])) is not None: return tk
-  is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
-  n_sm = 58 if is_l4 else 108
-  # 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3
-  # drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects KG=4/BK64 full-cache-line rows).
-  cands = [
-    (4, 8, 2, 2, 3 * n_sm),   # 128x128 (4w, 64x64 warp, 2 CTAs/SM)
-    (2, 8, 2, 2, n_sm),       # 64x128  (4w, 32x64 warp, >=2 CTAs/SM)
-    (4, 4, 2, 2, n_sm),       # 128x64  (4w, 64x32 warp)
-    (2, 4, 2, 2, 1),          # 64x64   (4w, 32x32 warp)
-    (4, 4, 2, 1, 1),          # 128x32  (2w)
-  ]
+  # O15 (TC_CTA_SMEM 1|2): 128x(128|64|32) tiles. O17 (3): 64x64 warp tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4), wave-aware across A100 (108 SMs)
+  # and L4 (58 SMs). 128x128_4w runs 2 CTAs/SM: it needs >=3*n_sm CTAs (1.5 full 2-CTA waves), so small-M/2048^3 drops to 64x128_4w
+  # (no tail-wave under-occupancy, and 64x128 auto-selects KG=4/BK64 full-cache-line rows). Candidates: (um, un, lm, ln, min globals)
+  n_sm = 58 if getattr(k.ren.target, "arch", "") == "sm_89" else 108
+  # 128x128 (64x64 warp, 2 CTAs/SM), 64x128 (32x64 warp), 128x64 (64x32 warp), 64x64 (32x32 warp), 128x32 (2 warps)
+  cands = [(4, 4, 2, ln, 128) for ln in (4, 2, 1)] if TC_CTA_SMEM.value < 3 else \
+          [(4, 8, 2, 2, 3 * n_sm), (2, 8, 2, 2, n_sm), (4, 4, 2, 2, n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
   best = None
   for um, un, lm, ln, min_g in cands:
-    if (tk:=_try_cta_tile(k, tc_rngs, ku, um, un, lm, ln)) is None: continue
+    if (tk:=_try_cta_tile(k, tc_rngs, um, un, lm, ln)) is None: continue
     best = tk
     if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= min_g, False): break
+  # O15 with TC_CTA_GUARD >= 5: launch the smaller CTA grid dim fastest (the last global is blockIdx.x), so the CTAs in flight share the tiles
+  # of the larger operand (the weight of a wide projection) through L2 instead of each streaming them from DRAM again
+  if best is not None and TC_CTA_SMEM.value < 3 and TC_CTA_GUARD.value >= 5 and len(g:=best.axes_of(AxisType.GLOBAL)) == 2 and \
+     resolve(best.full_shape[g[1]] > best.full_shape[g[0]], False):
+    try: best.apply_opt(Opt(OptOps.SWAP, g[0], g[1]))
+    except KernelOptError: pass
   return best
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
@@ -248,8 +221,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   return k
 
-def _mv_batch_ok(rows:int) -> bool:
-  return rows <= (MV_REUSE.value if MV_MAX_BATCH.value == -1 else MV_MAX_BATCH.value)
+def _mv_batch_ok(rows:int) -> bool: return rows <= (MV_REUSE.value if MV_MAX_BATCH.value == -1 else MV_MAX_BATCH.value)
 
 def matvec(k:Scheduler) -> Scheduler|None:
   """ y[n] = sum_k f(W[n,k], x[k]) for any elementwise f (casts, bitcasts, dequantization bit math), so fp32/fp16/bf16/mixed/int8/GGUF weights match.
@@ -295,19 +267,16 @@ def matvec(k:Scheduler) -> Scheduler|None:
 
   # vector width: the widest vector the renderer loads that divides the axis and keeps every load aligned
   vec_bytes, lanes, cta = getenv("MV_VEC_BYTES", 16), getenv("MV_THREADS_PER_ROW", 32), getenv("MV_CTA_THREADS", 128)
-  if min(vec_bytes, lanes, cta) <= 0: return None
   widths = [v for v in k.ren.vector_widths(mat.dtype) if v*mat.dtype.itemsize <= vec_bytes]
   vec = next((v for v in widths if v > 0 and divisor%v == 0 and all(t is term or t.divides(v) is not None for t in terms)), 1)
   # the matrix's other reduce axes by stride (the next contiguous run first), then any other reduce axis
   def stride(r:UOp) -> int: return next((int(t.src[1].arg) for t in terms if t.op is Ops.MUL and t.src[0] is r and t.src[1].op is Ops.CONST), 1<<62)
   mat_red = sorted([r for r in red if r is not ku and r in idx.ranges], key=lambda r: (stride(r), r.arg))
   out_axes = sorted([r for r in mat.ranges if r not in red], key=lambda r: (stride(r), r.arg))
-  if DEBUG >= 3: print(f"MATVEC: {k.full_shape=} {mat.dtype=} {vec=} ku={ku.render()} {red_sz=} {out_sz=} {vec_row=} {mat_row=}")
 
   k = k.copy()
-  def split(rng:UOp, amt:int, typ:AxisType) -> UOp:
-    # returns the remaining part of rng, the new range is the inner one
-    return k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (amt, typ)))[0]
+  # returns the remaining part of rng, the new range is the inner one
+  def split(rng:UOp, amt:int, typ:AxisType) -> UOp: return k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (amt, typ)))[0]
   def pow2_div(sz:int, cap:int) -> int: return next(d for d in (1<<i for i in range(cap.bit_length()-1, -1, -1)) if sz%d == 0)
   try:
     if vec > 1: ku = split(ku, vec, AxisType.UPCAST)
@@ -326,7 +295,6 @@ def matvec(k:Scheduler) -> Scheduler|None:
     # rows per thread, only for full width matrix loads: enough that the vector bytes loaded per row don't exceed its matrix bytes
     full = vec*mat.dtype.itemsize >= getenv("MV_LOAD_BYTES", 16)
     cap = 1 if q8 else getenv("MV_ROWS_PER_THREAD", 4)
-    if cap <= 0: return None
     rows = pow2_div(out_axes[0].vmax+1, min(cap, max(1, -(-vec_row//max(1, mat_row))))) if full else 1
     # narrow vectors (GGUF blocks are only 2 byte aligned) keep too few bytes in flight per thread: unroll the next blocks of the matrix
     for i,r in enumerate(chain):

@@ -1,7 +1,7 @@
 from __future__ import annotations
-import ctypes, functools, mmap, struct, time
+import ctypes, functools, itertools, mmap, struct, time
 from typing import Any, Callable
-from tinygrad.helpers import DEBUG, DEV, getenv, unwrap, to_name
+from tinygrad.helpers import DEBUG, DEV, getenv, to_name
 from tinygrad.device import Device, Buffer, BufferStorage, BufferSpec, Allocator, Compiled, MMIOInterface, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo
@@ -43,12 +43,10 @@ pm_cuda = PatternMatcher([ # None is the stream
                      sig[1:2].getaddr(ctx))),
 ])
 
+@functools.cache
 def _driver19():
-  from tinygrad.runtime.support.c import DLL
-  if "o19" not in DLL._loaded_:
-    lib = DLL._loaded_["o19"] = ctypes.CDLL(getenv("O19_LIB", ""))
-    check(lib.init19())
-  return DLL._loaded_["o19"]
+  check((lib:=ctypes.CDLL(getenv("O19_LIB", ""))).init19())
+  return lib
 
 def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp:
   (call, *deps), q = s.src, s.src[0].src[1]
@@ -56,17 +54,13 @@ def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> 
   h = ccallfn(cuda.cuCtxSetCurrent, rt_vars.index(0).load())
   ops = [x for c in call.body.src if (x:=pm_cuda.rewrite(c, ctx=q.device)) is not None]
   kernels = [i for i, op in enumerate(ops) if op[0] is cuda.cuLaunchKernel]
-  runs:list[list[int]] = []
-  for idx in kernels:
-    if not runs or runs[-1][-1]+1 != idx: runs.append([])
-    runs[-1].append(idx)
+  runs = [[i for _, i in g] for _, g in itertools.groupby(enumerate(kernels), lambda x: x[1] - x[0])]
   segments = {i:(i-run[0], len(run)+(slot<<16)) for slot,run in enumerate(runs) for i in run}
+  # the O19 shim drives a single context and aborts once a second CUDA device is open, so multi-GPU stays on the driver API
+  o19 = getenv("O19_LIB", "") and q.device == "CUDA" and not any(d.startswith("CUDA:") for d in Device._opened_devices)
   for i, (fn, *args) in enumerate(ops):
-    if getenv("O19_LIB", "") and i in kernels:
-      fn = _driver19().submit19
-      args.extend(segments[i] if q.device == "CUDA" and len(runs) <= 16 else (0, 0))
-    if getenv("O19_LIB", "") and fn is cuda.cuMemcpyAsync:
-      fn = _driver19().copy19
+    if o19 and i in kernels: fn, args = _driver19().submit19, [*args, *(segments[i] if len(runs) <= 16 else (0, 0))]
+    if o19 and fn is cuda.cuMemcpyAsync: fn = _driver19().copy19
     stream = rt_vars.after(h).index(2 if q.arg.name.startswith("COPY") else 1).load() # the stream after the last call
     h = ccallfn(fn, *[stream if a is None else UOp.const(a, dtypes.uint64) if isinstance(a, int) else a for a in args])
   return h.sink(arg=KernelInfo(call.body.arg.name)).call(UOp.extern((3,), dtypes.uint64, q.device, "handles").after(*deps))
@@ -80,6 +74,7 @@ Compiled.pm_encode += PatternMatcher([
 # device
 
 class CUDAAllocator(Allocator['CUDADevice']):
+  _pins:dict[int, tuple[int, bool]] = {}  # host addr -> (live device mappings, registered by tinygrad)
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     check((api:=self.dev.api).cuCtxSetCurrent(self.dev.context))
     if options.external_ptr: return BufferStorage(options.external_ptr)
@@ -96,12 +91,16 @@ class CUDAAllocator(Allocator['CUDADevice']):
     if buf.device.split(":")[0] == self.dev.device.split(":")[0]: return BufferStorage(buf._buf)
     if (host:=buf.get_storage().host) is None or host.addr % mmap.PAGESIZE: raise RuntimeError(f"{buf.device} memory is not page aligned host memory")
     check((api:=self.dev.api).cuCtxSetCurrent(self.dev.context))
-    if (status:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 0)) != cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED:
-      check(status) # another device pinned it already
+    # pin once for every context (PORTABLE|DEVICEMAP), registering the same range again from another device fails with 712
+    if (pin:=CUDAAllocator._pins.get(host.addr)) is None:
+      if (st:=api.cuMemHostRegister_v2(host.addr, buf.nbytes, 3)) != cuda.CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: check(st)
+      pin = (0, st == cuda.CUDA_SUCCESS)  # only unregister what tinygrad registered
+    CUDAAllocator._pins[host.addr] = (pin[0] + 1, pin[1])
     addr = init_c_var(api.CUdeviceptr, lambda x: check(api.cuMemHostGetDevicePointer_v2(ctypes.byref(x), host.addr, 0))).value
-    return BufferStorage(addr, status == cuda.CUDA_SUCCESS)
+    return BufferStorage(addr, host.addr)
   def _unmap(self, mapping:BufferStorage):
-    if mapping.meta: check(self.dev.api.cuMemHostUnregister(unwrap(mapping.host).addr))
+    if (pin:=CUDAAllocator._pins.pop(mapping.meta, (0, False)))[0] > 1: CUDAAllocator._pins[mapping.meta] = (pin[0] - 1, pin[1])
+    elif pin[1]: check(self.dev.api.cuMemHostUnregister(mapping.meta))
   def _offset(self, buf:int, size:int, offset:int) -> int: return buf + offset
 
 class CUDADevice(Compiled):

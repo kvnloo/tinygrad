@@ -1,11 +1,10 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
-from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE
+from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, TC_CTA_STAGES, TC_CTA_KGROUP
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD, TC_CTA_MIN_M, TC_CTA_SM89_NK
-from tinygrad.helpers import TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP
+from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_MIN_M, TC_CTA_SM89_NK
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
@@ -32,7 +31,6 @@ from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
 from tinygrad.codegen.late.cta_smem import apply_cta_smem
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
-from tinygrad.codegen.late.cp_async import apply_cp_async
 from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
 from tinygrad.codegen.rangeify import get_kernel_graph, _stack_select
@@ -298,11 +296,7 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
     if u in stop or u.op is Ops.CONST: return [u]
     if u.op is Ops.INDEX: return [u] if u.src[0].op is Ops.PARAM and set(u.ranges) <= rngs else None
     if u.op not in GroupOp.Elementwise or u.op in {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ, Ops.BITCAST}: return None
-    ret: list[UOp] = []
-    for x in u.src:
-      if (l:=pointwise(x, stop, rngs)) is None: return None
-      ret += l
-    return ret
+    return None if None in (ls:=[pointwise(x, stop, rngs) for x in u.src]) else [y for l in ls if l is not None for y in l]
   ss = [u for u in sink.toposort() if u.op is Ops.STORE]
   if len(ss) != 1 or len(ss[0].src) != 2: return False
   if level == 1: rs = [bare(ss[0].src[1])]
@@ -341,23 +335,17 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
   relaxed = multi or len(ks) > 1
   leaves: list[UOp] = []
   for x in m.src:
-    if kdense(x):
-      leaves.append(x)
-      continue
-    if level <= 2: return False
-    if (ls:=pointwise(x, set(), set(r.ranges)|set(ks))) is None: return False
-    if any(kdense(l) for l in ls):
-      leaves += [l for l in ls if kdense(l)]
-      continue
-    if level < 4 or not any(affine(l) for l in ls): return False
-    relaxed = True
+    if kdense(x): leaves.append(x)
+    elif level <= 2 or (ls:=pointwise(x, set(), set(r.ranges)|set(ks))) is None: return False
+    elif kd:=[l for l in ls if kdense(l)]: leaves += kd
+    elif level < 4 or not any(affine(l) for l in ls): return False
+    else: relaxed = True
   if relaxed and not any(weight(l) for l in leaves): return False
   # N: the output range of the (dense) weight operand
   N = max((i.src[0].arg for l in leaves for i in l.ranges if i not in ks and i in r.ranges), default=0)
-  sm89 = getattr(ren.target, "arch", "") == "sm_89"
   # sm_89 below level 5: the staged 128x128 tile walking N fastest loses on wide up projections and at M < 1024 (L4 weight re-reads);
   # level 5 launches the smaller grid dim fastest (heuristic _cta_smem_tiles) and drops both rules
-  sm89 = sm89 and level < 5
+  sm89 = getattr(ren.target, "arch", "") == "sm_89" and level < 5
   if sm89 and (nk:=TC_CTA_SM89_NK.value) and N >= nk * K: return False
   if (min_m:=TC_CTA_MIN_M.value) < 0: min_m = 1024 if sm89 and not (TC_CTA_SM89_NK.value and K >= TC_CTA_SM89_NK.value * N) else 0
   return not any(i.src[0].arg < min_m for i in r.ranges)
@@ -474,10 +462,8 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # hardware ranges are no longer loops; preserve their already lowered bounds
   sink = graph_rewrite(sink, pm_range_to_special, name="range to special")
 
-  # cp.async (sm_80+) two-stage pipelining of the tensor core reduce loop's global loads, opt-in with CP_ASYNC=1|2
-  # TC_CTA_SMEM (CUDA sm_80+) stages the CTA tensor core operand tiles in shared memory (mode 2 with its own cp.async double buffer);
-  # the O3 register cp.async pass only runs on kernels the CTA pass left alone
-  staged = apply_cta_smem(sink, ren) if cta else apply_cp_async(sink, ren)
+  # TC_CTA_SMEM (CUDA sm_80+) stages the CTA tensor core operand tiles in shared memory through a cp.async pipeline
+  staged = apply_cta_smem(sink, ren) if cta else sink
   if cta and staged is sink and TC_CTA_GUARD.value != 0:
     # the CTA pass declined the retiled kernel: reschedule it from the original AST exactly as TC_CTA_SMEM=0
     CTA_STATS["fallback"] += 1
@@ -629,9 +615,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL,
-                     ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD,
-                     TC_CTA_MIN_M,
-                     TC_CTA_SM89_NK, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP)
+                     ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TC_CTA_SMEM, TC_CTA_GUARD,
+                     TC_CTA_MIN_M, TC_CTA_SM89_NK, TC_CTA_STAGES, TC_CTA_KGROUP)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
@@ -819,8 +804,7 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
 def bitcast_to_view(ctx:tuple[dict[UOp, int], set[UOp]], bc:UOp):
   """a size-changing BITCAST of a contiguous range of a buffer (a GGUF tensor in its file) is a view of that range in the new dtype.
   Left as a value it is expanded to one load per narrow element plus shifts, which kernels can't vectorize."""
-  if bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
-  if not W3A: return None
+  if not W3A or bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
   # the view must start on an element of the new dtype
   if (cv := bc.contiguous_view()) is None or cv[0].op not in {Ops.BUFFER, Ops.EXTERN} or (cv[1]*cv[0].element_size()) % bc.dtype.itemsize: return None
   return contiguous_mops_to_view(ctx, bc, bc)
