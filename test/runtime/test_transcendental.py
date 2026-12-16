@@ -174,5 +174,16 @@ class TestTranscendentalVectorized(unittest.TestCase):
   def test_sqrt_vectorized(self):
     for vec_size in [1,2,3,4,5,127,128]: self._test_vectorized_op(Tensor.sqrt, np.sqrt, (0, 100), vec_size)
 
+class TestSqrtNegInf(unittest.TestCase):
+  def test_sqrt_neg_inf(self):
+    for dt in [d for d in (dtypes.float32, dtypes.float16) if d in supported_dtypes]:
+      for t in (0, 2):
+        with Context(TRANSCENDENTAL=t):
+          got = Tensor([-math.inf, -1.0, 0.0, 4.0, math.inf], dtype=dt).sqrt().numpy()
+          # pow(-inf, 0.25) is +inf in IEEE 754, only sqrt is nan
+          self.assertEqual(Tensor([-math.inf], dtype=dt).pow(0.25).item(), math.inf)
+        self.assertTrue(np.isnan(got[:2]).all(), f"{dt} TRANSCENDENTAL={t} got {got}")
+        np.testing.assert_allclose(got[2:], [0.0, 2.0, math.inf])
+
 if __name__ == '__main__':
   unittest.main()

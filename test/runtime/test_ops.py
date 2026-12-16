@@ -950,6 +950,13 @@ class TestOps(TensorTestCase):
   def test_abs(self):
     helper_test_op([(5,7)], torch.abs, Tensor.abs)
     helper_test_op([()], torch.abs, Tensor.abs)
+  def test_abs_neg_zero(self):
+    t = Tensor([-0.0, 0.0, -3.5, 3.5])
+    self.assertEqual(t.abs().numpy().view(np.uint32).tolist(), [0, 0, 0x40600000, 0x40600000])
+    self.assertEqual(t.abs().reciprocal()[0].item(), math.inf)
+    x = Tensor([-2.0, -0.0, 0.0, 2.0])
+    np.testing.assert_equal(x.abs().sum().gradient(x)[0].numpy(), [-1.0, 0.0, 0.0, 1.0])
+
   def test_abs_exact(self):
     for v in [-1., -0., 0., 1., math.inf, -math.inf, math.nan, -math.nan]:
       # abs(nan) gradient is undefined: torch=0, tinygrad=1, jax=-1

@@ -919,6 +919,7 @@ class ElementwiseMixin(CreationMixin):
     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).abs().numpy())
     ```
     """
+    if self.is_floating_point(): return self.ne(0).where((self < 0).where(-self, self), self.const_like(0))
     return self * self.sign()
 
   def tan(self) -> Self:

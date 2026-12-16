@@ -289,5 +289,6 @@ def get_transcendental_patterns(ops:tuple[Ops, ...], force_transcendental:bool) 
               (UPat(op, dtype=tuple(dt for dt in dtypes.floats if dt not in TRANSCENDENTAL_DTYPES), src=(UPat.var("d"),), name="x"),
                 lambda x,d: d.cast(dtypes.float32).alu(x.op).cast(x.dtype))]
   # rewrite SQRT to xpow 0.5
-  if Ops.SQRT not in ops or force_transcendental: pat.append((UPat(Ops.SQRT, src=UPat.var("d")), lambda d: xpow(d, d.const_like(0.5))))
+  if Ops.SQRT not in ops or force_transcendental:
+    pat.append((UPat(Ops.SQRT, src=UPat.var("d")), lambda d: (d < 0).where(d.const_like(math.nan), xpow(d, d.const_like(0.5)))))
   return PatternMatcher(pat)
