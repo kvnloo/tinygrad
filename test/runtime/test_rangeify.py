@@ -47,6 +47,15 @@ class TestRangeifyEdgeCase(unittest.TestCase):
     self.assertEqual(Tensor((Tensor([[1, 2, 3], [4, 5, 6]]).realize().uop + 1).index(Variable("w", 0, 1).bind(1))).tolist(), [5, 6, 7])
     self.assertEqual(Tensor(Tensor([7]).realize().expand(3).uop.index(Tensor([2, 0]).realize().uop)).tolist(), [7, 7])
 
+  # a PAD fill must keep the dtype of the padded tensor when the where around it folds to Invalid
+  def test_pad_fill_keeps_dtype_int32(self):
+    t = Tensor([2], dtype=dtypes.int32).realize()
+    self.assertEqual(t.cat(t).pad(((0, 1),), value=1).shrink(((2, 3),)).reshape(1, 1).expand((3, 1)).pad(((1, 0), (0, 1)), value=5).min().item(), 1)
+
+  def test_pad_fill_keeps_dtype_uint8(self):
+    u = Tensor([2], dtype=dtypes.uint8).realize()
+    self.assertEqual((-u.cat(u).pad((0, 1), value=3)[2:]).maximum(7).tolist(), [253])
+
   def test_variable_data_and_shape(self):
     # the same Variable has a data edge through CAST and a structural edge through SHRINK
     v = Variable("shared_v", 1, 10).bind(3)
