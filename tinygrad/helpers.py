@@ -292,6 +292,7 @@ CHECK_OOB = ContextVar("CHECK_OOB", 0)
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
+TPU_EXACT, TPU_PREC = ContextVar("TPU_EXACT", 0), ContextVar("TPU_PREC", "HIGHEST")
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
