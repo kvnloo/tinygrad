@@ -1,9 +1,33 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
-from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
+from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE, WARP_GROUP
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
+
+def warp_group_reduce(k:Scheduler) -> Scheduler|None:
+  """a single reduce over a contiguous axis whose inputs are not reused across outputs is bandwidth bound: give each output a group of
+  32-256 threads. lanes take consecutive 128-bit vectors and warps take consecutive strips, so loads coalesce; the group reduce goes
+  through shared memory. CUDA/NV only: on METAL it is neutral overall and up to 2.4x slower on small rows (sum 256x1024 fp16)."""
+  if not WARP_GROUP or not k.ren.has_local or not k.ren.has_shared or k.ren.target.device not in ("CUDA", "NV"): return None
+  if len(k.reduceops) != 1 or (rop:=k.reduceop) is None: return None
+  if len(red:=k.axes_of(AxisType.WEAK, reduce=True)) != 1 or not isinstance(sz:=k.full_shape[red[0]], int) or sz < 256: return None
+  rng, outs = k.rngs[red[0]], [k.rngs[i] for i in k.axes_of(reduce=False)]
+  loads = [u for u in rop.src[0].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and rng in u.ranges]
+  # every load is unit stride in the reduce axis and indexed by every output axis
+  if not loads or not all(any(t is rng for t in u.src[1].get_idx().split_uop(Ops.ADD)) and all(o in u.ranges for o in outs)
+                          for u in loads): return None
+  vec = max(1, 16 // max(u.dtype.itemsize for u in loads))
+  for warps, up in itertools.product((8, 4, 2, 1), (vec, vec//2, vec//4, 1)):
+    if up >= 1 and sz % (32*warps*up) == 0: break
+  else: return None
+  if DEBUG >= 3: print(f'warp group reduce: {sz=} {warps=} {up=} {k.full_shape}')
+  k = k.copy()
+  try:
+    for amt, atype in ((up, AxisType.UPCAST), (32, AxisType.LOCAL), (warps, AxisType.LOCAL)):
+      if amt > 1: rng = k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (amt, atype)))[0]
+  except KernelOptError: return None
+  return k
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -76,6 +100,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
             if MV_BLOCKSIZE > 1: k.apply_opt(Opt(OptOps.SPLIT, global_idx, (MV_BLOCKSIZE, AxisType.LOCAL)))
             if MV_ROWS_PER_THREAD > 1: k.apply_opt(Opt(OptOps.SPLIT, global_idx, (MV_ROWS_PER_THREAD, AxisType.UPCAST)))
             return k
+
+  if (wk:=warp_group_reduce(k)) is not None: return wk
 
   # are we grouping? (requires local shape support)
   if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
