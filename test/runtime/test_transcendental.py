@@ -140,6 +140,22 @@ class TestFloat16Log2(unittest.TestCase):
         # denormals have lower precision due to float16 limitations
         np.testing.assert_allclose(result, expected, rtol=5e-2, err_msg=f"log2({val})")
 
+  @Context(TRANSCENDENTAL=2)
+  def test_log2_negative_denormal(self):
+    x = np.array([0x80000001, 0x80100000, 0x80200001, 0x807FFFFF], dtype=np.uint32).view(np.float32)
+    if (Tensor(x[:1]) < 0).item(): self.assertTrue(np.isnan(Tensor(x).log2().numpy()).all())
+    if dtypes.float16 in supported_dtypes:
+      x16 = np.arange(0x8001, 0x8400, dtype=np.uint16).view(np.float16)
+      if (Tensor(x16[:1]) < 0).item(): self.assertTrue(np.isnan(Tensor(x16).log2().numpy()).all())
+    self.assertEqual(Tensor([-0.0], dtype=dtypes.float32).log2().item(), -math.inf)
+
+  @unittest.skipUnless(dtypes.float16 in supported_dtypes, f"no float16 on {Device.DEFAULT}")
+  @Context(TRANSCENDENTAL=2)
+  def test_exp2_float16_denormal(self):
+    if not (Tensor(np.array([0x0001], dtype=np.uint16).view(np.float16)) > 0).item(): self.skipTest(f"{Device.DEFAULT} flushes float16 denormals")
+    x = np.array([-22.015625, -23.0, -24.0, -24.5, -25.0, -25.5], dtype=np.float16)
+    self.assertEqual(Tensor(x).exp2().numpy().view(np.uint16).tolist(), [4, 2, 1, 1, 0, 0])
+
 class TestTranscendentalVectorized(unittest.TestCase):
   def _vectorized_data(self, low, high, vec_size):
     np_data = np.linspace(low, high, num=(128 // vec_size) * vec_size, dtype=np.float32).reshape(-1, vec_size)
