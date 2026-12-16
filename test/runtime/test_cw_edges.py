@@ -15,3 +15,11 @@ class TestSinCodyWaite(unittest.TestCase):
     for t in (0, 2):
       with Context(TRANSCENDENTAL=t): got = Tensor(x).sin().numpy().view(np.uint32)
       for (xh, ref), g in zip(cases, got): self.assertLessEqual(_steps(g, ref, 32), 3, f"sin({xh:#x}) TRANSCENDENTAL={t} got {int(g):#x}")
+
+  def test_midpoints(self):
+    from tinygrad.codegen.decomp.transcendental import cody_waite_reduction
+    for dt, points, expected in ((np.float16, [1.5703125, 26.6875], [0,8]), (np.float32, [1.570796251296997, 23.56194496154785], [0,8])):
+      x = np.array(points, dtype=dt)
+      r, q = cody_waite_reduction(Tensor(x).uop)
+      np.testing.assert_equal(Tensor(q).numpy(), expected)
+      np.testing.assert_equal(np.signbit(Tensor(r).numpy()), [False,dt == np.float32])

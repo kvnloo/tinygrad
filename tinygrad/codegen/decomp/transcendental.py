@@ -141,7 +141,15 @@ def cody_waite_reduction(d:UOp) -> tuple[UOp, UOp]:
 
   m_1_pi = 0.318309886183790671537767526745028724
   qdh = (d * (m_1_pi / 2.0**24)).cast(dtypes.int64).cast(d.dtype) * (2.0**24)
-  quadrant = rintk(d * m_1_pi -qdh) if d.dtype == dtypes.float64 else rintk(d * m_1_pi)
+  if d.dtype != dtypes.float64:
+    # Multiplication by a rounded reciprocal can cross a half-integer. Compare with the split midpoint instead.
+    x = (d < 0).where(-d, d).cast(dtypes.float32)
+    whole = (x * m_1_pi).cast(dtypes.int32)
+    mid = _reduce_d(x, whole.cast(dtypes.float32) + 0.5)
+    nearest = whole + (mid >= 0).cast(dtypes.int32)
+    quadrant = (d < 0).where(-nearest, nearest)
+    return _reduce_d(d.cast(dtypes.float32), quadrant.cast(dtypes.float32)).cast(d.dtype), quadrant
+  quadrant = rintk(d * m_1_pi -qdh)
   return _reduce_d(d, quadrant.cast(d.dtype)), quadrant.cast(dtypes.int32)
 
 # *** approximate sine on small angle. ***
