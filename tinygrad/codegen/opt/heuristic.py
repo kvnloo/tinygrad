@@ -1,9 +1,61 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
-from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
+from tinygrad.codegen.late.cta_smem import cta_smem_supported
+from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_TILE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
+
+# O17 explicit/auto tile table: (up_m, up_n, lo_m, lo_n, min_ctas_a100, min_ctas_l4)
+# After TC (N=8, M=16, K=16): BM = 16*up_m*lo_m, BN = 8*up_n*lo_n, threads = 32*lo_m*lo_n
+_O17_TILE_MAP: dict[str, tuple[int, int, int, int]] = {
+  "128x256_8w": (4, 8, 2, 4), "256x128_8w": (4, 8, 4, 2),
+  "128x128_4w": (4, 8, 2, 2), "128x128_8w": (4, 4, 2, 4),
+  "64x128_4w":  (2, 8, 2, 2), "128x64_4w":  (4, 4, 2, 2),
+  "64x64_4w":   (2, 4, 2, 2), "128x32_2w":  (4, 4, 2, 1),
+}
+
+def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], ku:int, um:int, un:int, lm:int, ln:int) -> Scheduler|None:
+  tk, rngs = k.copy(), list(tc_rngs)
+  try:
+    up, lo = AxisType.UPCAST, AxisType.LOCAL
+    for idx, size, atype in ((2, ku, up), (1, um, up), (0, un, up), (1, lm, lo), (0, ln, lo)):
+      if size == 1: continue
+      if rngs[idx].src[0].divides(size) is None: raise KernelOptError(f"{size} does not divide axis")
+      rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+  except KernelOptError: return None
+  return tk
+
+def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
+  ku = TC_CTA_KUP.value  # K upcast: 2 -> K tile 32 per barrier, 1 -> K tile 16 (no partial-sum adds)
+  if TC_CTA_SMEM.value < 3:
+    # O15 exact tile picker (byte-identical)
+    best = None
+    for ln in (4, 2, 1):
+      if (tk:=_try_cta_tile(k, tc_rngs, ku, 4, 4, 2, ln)) is None: continue
+      best = tk
+      if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= 128, False): break
+    return best
+  # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
+  if (ov:=TC_CTA_TILE.value) and ov in _O17_TILE_MAP:
+    if (tk:=_try_cta_tile(k, tc_rngs, ku, *_O17_TILE_MAP[ov])) is not None: return tk
+  is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
+  n_sm = 58 if is_l4 else 108
+  # 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3
+  # drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects KG=4/BK64 full-cache-line rows).
+  cands = [
+    (4, 8, 2, 2, 3 * n_sm),   # 128x128 (4w, 64x64 warp, 2 CTAs/SM)
+    (2, 8, 2, 2, n_sm),       # 64x128  (4w, 32x64 warp, >=2 CTAs/SM)
+    (4, 4, 2, 2, n_sm),       # 128x64  (4w, 64x32 warp)
+    (2, 4, 2, 2, 1),          # 64x64   (4w, 32x32 warp)
+    (4, 4, 2, 1, 1),          # 128x32  (2w)
+  ]
+  best = None
+  for um, un, lm, ln, min_g in cands:
+    if (tk:=_try_cta_tile(k, tc_rngs, ku, um, un, lm, ln)) is None: continue
+    best = tk
+    if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= min_g, False): break
+  return best
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
@@ -23,6 +75,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     1: allows kernels with multiple reduce axes and also multiplication of Ops.CAST'd buffers
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
+  TC_CTA_SMEM -- CUDA sm_80+: use a 128x128 (or 64x128) CTA tile with a K tile of 32 whose operand tiles are staged in shared memory
   """
   # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
   if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or (TC_OPT.value >= 1)):
@@ -32,6 +85,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+      if TC_CTA_SMEM and cta_smem_supported(k.ren) and (ck:=_cta_smem_tiles(tk, rngs)) is not None: return ck
       if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
         if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
         if (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None: split(0, size, AxisType.LOCAL)
