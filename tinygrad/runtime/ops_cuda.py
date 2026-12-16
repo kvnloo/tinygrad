@@ -43,30 +43,16 @@ pm_cuda = PatternMatcher([ # None is the stream
                      sig[1:2].getaddr(ctx))),
 ])
 
-def _driver19():
-  from tinygrad.runtime.support.c import DLL
-  if "o19" not in DLL._loaded_:
-    lib = DLL._loaded_["o19"] = ctypes.CDLL(getenv("O19_LIB", ""))
-    check(lib.init19())
-  return DLL._loaded_["o19"]
-
 def cuda_submit(s:UOp, ccallfn:Callable[[Any, *tuple[UOp, ...]], UOp]=ccall) -> UOp:
   (call, *deps), q = s.src, s.src[0].src[1]
   rt_vars = UOp.param(0, dtypes.uint64, 3, q.device, name="rt_vars") # [ctx, compute stream, copy stream]
   h = ccallfn(cuda.cuCtxSetCurrent, rt_vars.index(0).load())
   ops = [x for c in call.body.src if (x:=pm_cuda.rewrite(c, ctx=q.device)) is not None]
-  kernels = [i for i, op in enumerate(ops) if op[0] is cuda.cuLaunchKernel]
-  runs:list[list[int]] = []
-  for idx in kernels:
-    if not runs or runs[-1][-1]+1 != idx: runs.append([])
-    runs[-1].append(idx)
-  segments = {i:(i-run[0], len(run)+(slot<<16)) for slot,run in enumerate(runs) for i in run}
-  for i, (fn, *args) in enumerate(ops):
-    if getenv("O19_LIB", "") and i in kernels:
-      fn = _driver19().submit19
-      args.extend(segments[i] if q.device == "CUDA" and len(runs) <= 16 else (0, 0))
-    if getenv("O19_LIB", "") and fn is cuda.cuMemcpyAsync:
-      fn = _driver19().copy19
+  # O19_LIB: opt-in graph replay of contiguous kernel launches through a driver shim (extra/o19)
+  if getenv("O19_LIB", ""):
+    from extra.o19.route import route19
+    ops = route19(ops, q.device)
+  for fn, *args in ops:
     stream = rt_vars.after(h).index(2 if q.arg.name.startswith("COPY") else 1).load() # the stream after the last call
     h = ccallfn(fn, *[stream if a is None else UOp.const(a, dtypes.uint64) if isinstance(a, int) else a for a in args])
   return h.sink(arg=KernelInfo(call.body.arg.name)).call(UOp.extern((3,), dtypes.uint64, q.device, "handles").after(*deps))
