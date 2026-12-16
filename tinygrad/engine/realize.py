@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import cast, Iterator, Any, Sequence
 import decimal, struct
 from dataclasses import dataclass, replace, field
-from tinygrad.helpers import colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
+from tinygrad.helpers import ContextVar, colored, DEBUG, GlobalCounters, ansipad, Context, to_tuple, unwrap, dedup, pluralize, to_name
 from tinygrad.helpers import time_to_str, PROFILE, ProfilePointEvent, cpu_events, perf_counter_us, cpu_profile
 from tinygrad.uop.ops import Ops, PatternMatcher, UOp, UPat, sym_infer, GroupOp, graph_rewrite, exec_alu, rewrite_group
 from tinygrad.device import Device, Buffer, ProfileGraphEntry, HOST_DEVS, BufferSpec, Compiled, host_of
@@ -79,6 +79,18 @@ def get_runtime(device:str, ast:UOp, cache=True):
 
 capturing: list = []  # put classes with an add_export method in here
 
+JIT_EXEC_PLAN = ContextVar("JIT_EXEC_PLAN", 0)
+
+def _has_param(u:UOp) -> bool:
+  todo, seen = [u], set()
+  while todo:
+    x = todo.pop()
+    if x in seen: continue
+    if x.op is Ops.PARAM: return True
+    seen.add(x)
+    todo.extend(x.src)
+  return False
+
 @dataclass
 class ExecContext:
   var_vals: dict[str, int] = field(default_factory=dict)
@@ -88,6 +100,7 @@ class ExecContext:
   wait: bool = False
   timeout: int|None = None
   cache: bool = True
+  plans: dict|None = None
 
 def _resolve(b:UOp, inputs:tuple[UOp, ...]) -> UOp:
   if b.op in (Ops.MSELECT, Ops.SHRINK, Ops.BITCAST, Ops.GETADDR): return b.replace(src=(_resolve(b.src[0], inputs), *b.src[1:]))
@@ -107,12 +120,30 @@ def exec_kernel(ctx:ExecContext, call:UOp, ast:UOp, device:str|None=None) -> lis
   if device is None:
     device = to_tuple(get_call_arg_uops(call)[0].device)[0]
     if device.split(":")[0] in HOST_DEVS: Device[device].synchronize(ctx.timeout)
+  # Cache only parameter layout and symbolic expressions. Never retain a mapped handle or an allocation across calls.
   prg_bufs = {i:_buffer(call.src[1+i], ctx.input_uops).ensure_allocated() for i in ast.arg.globals}
+  key = (call, ast, device)
+  plans = ctx.plans if ctx.jit and ctx.cache and JIT_EXEC_PLAN and not PROFILE else None
+  if ctx.plans is not None and plans is None: ctx.plans.clear()
+  if plans is not None and (ast.key, device) not in runtime_cache: plans.pop(key, None)
   rt = get_runtime(device, ast, cache=ctx.cache)
   def scalar(a:UOp): return ctx.var_vals[a.expr] if a.is_variable else _resolve(a, ctx.input_uops).val
   try:
-    args = [scalar(call.scalar_arg(p)) if p.addrspace is AddrSpace.ALU else prg_bufs[p.arg.slot].get_buf(device) for p in ast.kernel_params]
-    global_sz, local_sz = (tuple(sym_infer(x, ctx.var_vals) for x in dims) for dims in ast.arg.launch_dims(call))
+    if plans is None:
+      args = [scalar(call.scalar_arg(p)) if p.addrspace is AddrSpace.ALU else prg_bufs[p.arg.slot].get_buf(device) for p in ast.kernel_params]
+      dims = ast.arg.launch_dims(call)
+    else:
+      if key not in plans:
+        layout: list[tuple] = []
+        for p in ast.kernel_params:
+          if p.addrspace is not AddrSpace.ALU: layout.append((p.arg.slot, None, None))
+          else:
+            a = call.scalar_arg(p)
+            layout.append((None, a, None) if a.is_variable or _has_param(a) else (None, None, scalar(a)))
+        plans[key] = (layout, ast.arg.launch_dims(call))
+      layout, dims = plans[key]
+      args = [prg_bufs[i].get_buf(device) if i is not None else scalar(a) if a is not None else val for i,a,val in layout]
+    global_sz, local_sz = (tuple(sym_infer(x, ctx.var_vals) for x in dim) for dim in dims)
   except KeyError as e: raise RuntimeError(f"unbound Variable {e}") from None
   return [rt(*args, global_size=global_sz, local_size=local_sz, wait=ctx.wait, timeout=ctx.timeout)]
 
@@ -226,11 +257,12 @@ def link_linear(linear:UOp, input_uops:list[UOp]|None=None) -> UOp:
   if ctx.refs: linked = linked.replace(src=(linked.src[0].after(*dedup(ctx.refs)), *linked.src[1:])) # attach refs to linear
   return linked
 
-def run_linear(linear:UOp, var_vals:dict[str, int]|None=None, input_uops:Sequence[UOp]=(), update_stats=True, jit=False, wait=False):
+def run_linear(linear:UOp, var_vals:dict[str, int]|None=None, input_uops:Sequence[UOp]=(), update_stats=True, jit=False, wait=False,
+               plans:dict|None=None):
   assert linear.op is Ops.LINEAR, f"run_linear calls on {linear.op}"
   if len(linear.src) == 0: return
   var_vals = {f"e{i}": x.arg.val for i,x in enumerate(input_uops) if x.is_bound_var} | (var_vals or {})
-  ctx = ExecContext(var_vals, tuple(input_uops), update_stats, jit, wait or DEBUG>=2)
+  ctx = ExecContext(var_vals, tuple(input_uops), update_stats, jit, wait or DEBUG>=2, plans=plans)
   for call in linear.src: track_stats(ctx, call.without_after, perf_counter_us(), pm_exec.rewrite(call.without_after, ctx))
 
 def time_call(call:UOp, var_vals:dict[str, int]|None=None, timeout:int|None=None, clear_l2:bool=False) -> Iterator[float]:
