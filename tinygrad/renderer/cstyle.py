@@ -487,9 +487,9 @@ class CUDARenderer(CStyleLanguage):
   def render_vector_prefix(self, dt:DType, count:int) -> str:
     vec, scal = self._render_dtype(dt, count, AddrSpace.REG), self.render_dtype(dt)
     elems, header = ', '.join(_nms[:count]), ', '.join([f"{scal} {x}" for x in _nms[:count]])
-    # wider than gep_arr_threshold, lanes are accessed by index
+    # wider than gep_arr_threshold, lanes are accessed by index n (lane 12 is named i, so the index can't be)
     cases = " ".join(f"case {i}: return {name};" for i,name in enumerate(_nms[:count]))
-    sub = f" __device__ {scal} operator[](int i) const {{ switch(i) {{ {cases} }} return x; }}" if count > self.gep_arr_threshold else ""
+    sub = f" __device__ {scal} operator[](int n) const {{ switch(n) {{ {cases} }} return x; }}" if count > self.gep_arr_threshold else ""
     return f"struct __align__({dt.itemsize * count}) {vec} {{ {scal} {elems};{sub} }}; " \
            f"__device__ {vec} make_{vec}({header}) {{ {vec} r={{{elems}}}; return r; }}"
 
