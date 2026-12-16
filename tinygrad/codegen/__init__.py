@@ -4,7 +4,7 @@ import itertools, functools, time, inspect
 from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD, TC_CTA_MIN_M
+from tinygrad.helpers import CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD, TC_CTA_MIN_M, TC_CTA_SM89_NK
 from tinygrad.helpers import TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
@@ -287,16 +287,21 @@ CTA_STATS: dict[str, int] = {"eligible": 0, "declined": 0, "fallback": 0}
 
 def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   """TC_CTA_GUARD level: 0 any kernel (unguarded), 1 one STORE of a two-range ADD REDUCE of a product of two dense PARAM loads,
-  2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms)"""
+  2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms),
+  4 also up to two REDUCEs sharing the output ranges (SwiGLU gate*up) and affine (non-dense, e.g. head-major) operand loads, for
+  projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
+  K loop (postrange _apply_tc_opt), the smaller CTA grid dim launched fastest and no sm_89 size rules. Level >= 4 kernels the cta_smem
+  pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
+  wrong schedule"""
   if level == 0: return True
   def bare(u:UOp) -> UOp: return u.src[0] if u.op is Ops.CAST else u
   def dense(x:UOp, k:UOp) -> bool:
     if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM: return False
     if len(x.ranges) != 2 or k not in x.ranges or any(i.src[0].op is not Ops.CONST for i in x.ranges): return False
     return any(x.src[1] is (i*j.src[0]+j).simplify() for i,j in itertools.permutations(x.ranges))
-  def pointwise(u:UOp, stop:UOp|None, rngs:set) -> list[UOp]|None:
+  def pointwise(u:UOp, stop:set[UOp], rngs:set) -> list[UOp]|None:
     # leaves of an elementwise tree (stopping at `stop`) if every load is a PARAM load over a subset of rngs, else None
-    if u is stop or u.op is Ops.CONST: return [u]
+    if u in stop or u.op is Ops.CONST: return [u]
     if u.op is Ops.INDEX: return [u] if u.src[0].op is Ops.PARAM and set(u.ranges) <= rngs else None
     if u.op not in GroupOp.Elementwise or u.op in {Ops.CMPLT, Ops.CMPNE, Ops.CMPEQ, Ops.BITCAST}: return None
     ret: list[UOp] = []
@@ -306,21 +311,62 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
     return ret
   ss = [u for u in sink.toposort() if u.op is Ops.STORE]
   if len(ss) != 1 or len(ss[0].src) != 2: return False
-  if level == 1: r = bare(ss[0].src[1])
+  if level == 1: rs = [bare(ss[0].src[1])]
   else:
     rs = [u for u in ss[0].src[1].toposort() if u.op is Ops.REDUCE]
-    if len(rs) != 1 or pointwise(ss[0].src[1], rs[0], set(rs[0].ranges)) is None: return False
-    r = rs[0]
-  if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) == 2 and len(r.ranges) == 2): return False
-  if (min_m:=TC_CTA_MIN_M.value) < 0: min_m = 1024 if (getattr(ren.target, "arch", "") == "sm_89" and TC_CTA_SMEM.value < 3) else 0
-  if any(i.src[0].op is not Ops.CONST or i.src[0].arg < min_m for i in r.ranges): return False
-  m, k = bare(r.src[0]), r.src[1]
+    if not (len(rs) == 1 or (level >= 4 and len(rs) == 2 and set(rs[0].ranges) == set(rs[1].ranges))): return False
+    if pointwise(ss[0].src[1], set(rs), set(rs[0].ranges)) is None: return False
+  return all(_gemm_reduce(r, ren, level, len(rs) > 1, dense, pointwise, bare) for r in rs)
+
+def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, bare) -> bool:
+  # one ADD REDUCE over two output ranges and a K axis; level 4 also takes a K axis split in two by a head-major operand (k = h*hd+d)
+  if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) in ((2, 3) if level >= 4 else (2,)) and len(r.ranges) == 2): return False
+  ks = list(r.src[1:])
+  if any(i.op is not Ops.RANGE or i.src[0].op is not Ops.CONST for i in list(r.ranges)+ks): return False
+  m = bare(r.src[0])
   if m.op is not Ops.MUL or len(m.src) != 2: return False
-  if level <= 2: return all(dense(x, k) for x in m.src)
+  K = prod(i.src[0].arg for i in ks)
+  def at(x:UOp, env:dict[UOp, int]) -> int|None:
+    v = x.substitute({u: u.const_like(n) for u, n in env.items()}).simplify()
+    return v.arg if v.op is Ops.CONST else None
+  def kdense(x:UOp) -> bool:
+    # a row-major [N, K] or [K, N] PARAM load over one output range and the (possibly split) K axis
+    if len(ks) == 1: return dense(x, ks[0])
+    if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM or set(ks) - set(x.ranges): return False
+    if len(os_:=[i for i in x.ranges if i not in ks]) != 1: return False
+    o, n = os_[0], os_[0].src[0].arg
+    k0n, k1n = ks[0].src[0].arg, ks[1].src[0].arg
+    pts = [{o: 0, ks[0]: 0, ks[1]: 0}, {o: 1, ks[0]: 0, ks[1]: 0}, {o: 0, ks[0]: 1, ks[1]: 0}, {o: 0, ks[0]: 0, ks[1]: 1},
+           {o: n-1, ks[0]: k0n-1, ks[1]: k1n-1}, {o: n//3, ks[0]: k0n//2, ks[1]: 3 % k1n}]
+    def kf(e): return e[ks[0]] * ks[1].src[0].arg + e[ks[1]]
+    vals = [at(x.src[1], e) for e in pts]
+    return any(all(v == f(e) for v, e in zip(vals, pts)) for f in (lambda e: e[o]*K + kf(e), lambda e: kf(e)*n + e[o]))
+  def affine(x:UOp) -> bool:
+    return x.op is Ops.INDEX and len(x.src) == 2 and x.src[0].op is Ops.PARAM and bool(set(ks) & set(x.ranges)) and len(x.ranges) >= 2
+  def weight(x:UOp) -> bool: return kdense(x) and all(i.src[0].arg >= 1024 for i in x.ranges if i not in ks) and K >= 1024
+  relaxed = multi or len(ks) > 1
+  leaves: list[UOp] = []
   for x in m.src:
-    if dense(x, k): continue
-    if (ls:=pointwise(x, None, set(r.ranges)|{k})) is None or not any(dense(l, k) for l in ls): return False
-  return True
+    if kdense(x):
+      leaves.append(x)
+      continue
+    if level <= 2: return False
+    if (ls:=pointwise(x, set(), set(r.ranges)|set(ks))) is None: return False
+    if any(kdense(l) for l in ls):
+      leaves += [l for l in ls if kdense(l)]
+      continue
+    if level < 4 or not any(affine(l) for l in ls): return False
+    relaxed = True
+  if relaxed and not any(weight(l) for l in leaves): return False
+  # N: the output range of the (dense) weight operand
+  N = max((i.src[0].arg for l in leaves for i in l.ranges if i not in ks and i in r.ranges), default=0)
+  sm89 = getattr(ren.target, "arch", "") == "sm_89"
+  # sm_89 below level 5: the staged 128x128 tile walking N fastest loses on wide up projections and at M < 1024 (L4 weight re-reads);
+  # level 5 launches the smaller grid dim fastest (heuristic _cta_smem_tiles) and drops both rules
+  sm89 = sm89 and level < 5
+  if sm89 and (nk:=TC_CTA_SM89_NK.value) and N >= nk * K: return False
+  if (min_m:=TC_CTA_MIN_M.value) < 0: min_m = 1024 if sm89 and not (TC_CTA_SM89_NK.value and K >= TC_CTA_SM89_NK.value * N) else 0
+  return not any(i.src[0].arg < min_m for i in r.ranges)
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
@@ -351,6 +397,9 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # TC_CTA_SMEM only retiles kernels cta_gemm_eligible accepts, every other kernel is scheduled exactly as with TC_CTA_SMEM=0
     if TC_CTA_SMEM and not ast.arg.beam and TC_OPT.value == 1 and USE_TC.value == 1:
       CTA_STATS["eligible" if (cta:=cta_gemm_eligible(sink, ren, TC_CTA_GUARD.value)) else "declined"] += 1
+    # Single-projection mode 3 only. Re-enter from the untouched AST for paired reductions.
+    if cta and TC_CTA_SMEM.value == 3 and sum(u.op is Ops.REDUCE for u in sink.toposort()) > 1:
+      with Context(TC_CTA_SMEM=2): return full_rewrite_to_sink(ast, ren, optimize)
     with Context(TC_CTA_SMEM=TC_CTA_SMEM.value if cta else 0): sink = apply_opts(sink, ren, beam=ast.arg.beam)
 
   # ** expander (expand_rewrite) **
@@ -441,7 +490,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if cta and staged is sink and TC_CTA_GUARD.value != 0:
     # the CTA pass declined the retiled kernel: reschedule it from the original AST exactly as TC_CTA_SMEM=0
     CTA_STATS["fallback"] += 1
-    with Context(TC_CTA_SMEM=0): return full_rewrite_to_sink(ast, ren, optimize)
+    with Context(TC_CTA_SMEM=2 if TC_CTA_SMEM.value == 3 else 0): return full_rewrite_to_sink(ast, ren, optimize)
   sink = staged
 
   # this was the linearizer
@@ -590,7 +639,8 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL,
                      ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, CP_ASYNC, TC_CTA_SMEM, TC_CTA_KUP, TC_CTA_GUARD,
-                     TC_CTA_MIN_M, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP)
+                     TC_CTA_MIN_M,
+                     TC_CTA_SM89_NK, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_STAGES, TC_CTA_GRID_SWIZZLE, TC_CTA_TILE, TC_CTA_HOIST_LDM, TC_CTA_KGROUP)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])

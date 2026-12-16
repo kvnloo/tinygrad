@@ -670,3 +670,5 @@ class count:
     cur = self.n
     self.n += self.step
     return cur
+
+TC_CTA_SM89_NK = ContextVar("TC_CTA_SM89_NK", 3)  # sm_89: decline GEMMs with N >= this*K (up proj), and exempt K >= this*N from MIN_M; 0 off
