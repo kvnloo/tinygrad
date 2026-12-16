@@ -12,6 +12,10 @@ settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
 
+def _ulp_steps(got, ref, bits:int) -> int:
+  def ordered(u): return (1 << (bits-1)) - u if u & (1 << (bits-1)) else u
+  return abs(ordered(int(got)) - ordered(int(ref)))
+
 class TestTranscendentalMath(unittest.TestCase):
   @unittest.skipUnless(dtypes.float64 in supported_dtypes, f"no float64 on {Device.DEFAULT}")
   @unittest.skipIf(DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"}, "crashed")
@@ -102,6 +106,27 @@ class TestFromFuzzer(unittest.TestCase):
       _test_value(-fmin * scale)
     _test_value(0)
     _test_value(0.0000009)
+
+class TestSinhCoshAtan(unittest.TestCase):
+  # refs are correctly rounded float32
+  def _check(self, fxn, cases, max_steps=1):
+    x = np.array([c[0] for c in cases], dtype=np.uint32).view(np.float32)
+    got = fxn(Tensor(x)).numpy().view(np.uint32)
+    for (xh, ref), g in zip(cases, got): self.assertLessEqual(_ulp_steps(g, ref, 32), max_steps, f"{xh:#x} got {int(g):#x} want {ref:#x}")
+
+  def test_sinh(self):
+    # tiny and subnormal x cancel in exp(x) - exp(-x), large x overflows exp(x) before sinh(x) does
+    self._check(Tensor.sinh, [(0x00000001, 0x00000001), (0x80400000, 0x80400000), (0x33000000, 0x33000000), (0x3F800000, 0x3F966CFE),
+                              (0x42B17218, 0x7F000002), (0xC2B17218, 0xFF000002), (0x42B2D4FC, 0x7F7FFFEC)])
+
+  def test_cosh(self):
+    self._check(Tensor.cosh, [(0x00000000, 0x3F800000), (0x41300000, 0x46E9E224), (0x42ABE4B8, 0x7CFF18CD), (0xC2B17218, 0x7F000002),
+                              (0x42B2D4FC, 0x7F7FFFEC)])
+
+  def test_atan(self):
+    # x / sqrt(1 + x*x) overflows to nan and loses subnormals
+    self._check(Tensor.atan, [(0x00000001, 0x00000001), (0x80400000, 0x80400000), (0x3ED413CD, 0x3EC90FDB), (0x401A827A, 0x3F96CBE4),
+                              (0x4535103B, 0x3FC9048B), (0x5F800000, 0x3FC90FDB), (0xFF7FFFFF, 0xBFC90FDB), (0x7F800000, 0x3FC90FDB)])
 
 class TestFloat16Log2(unittest.TestCase):
   """Tests for native float16 log2 implementation (no float32 cast)"""

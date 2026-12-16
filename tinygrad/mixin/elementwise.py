@@ -962,7 +962,21 @@ class ElementwiseMixin(CreationMixin):
     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).atan().numpy())
     ```
     """
-    return (self / (1 + self * self).sqrt()).asin()
+    x = self.cast(least_upper_dtype(out_dt:=least_upper_float(self.dtype), dtypes.float32))
+    # reduce |x| to [0, tan(pi/8)] with atan(x) = pi/2 - atan(1/x) and atan(x) = pi/4 + atan((x-1)/(x+1))
+    ax = x.abs()
+    hi, md = ax > 2.414213562373095, ax > 0.41421356237309505
+    t = hi.where(-1.0 / hi.where(ax, 1.0), md.where((ax - 1.0) / (ax + 1.0), ax))
+    t2 = t * t
+    if x.dtype == dtypes.float64:
+      p = polyN(t2, [-8.750608600031904122785e-01, -1.615753718733365076637e+01, -7.500855792314704667340e+01,
+                     -1.228866684490136173410e+02, -6.485021904942025371773e+01])
+      q = polyN(t2, [1.0, 2.485846490142306297962e+01, 1.650270098316988542046e+02,
+                     4.328810604912902668951e+02, 4.853903996359136964868e+02, 1.945506571482613964425e+02])
+      y = t + t * t2 * (p / q)
+    else: y = t + t * t2 * polyN(t2, [8.05374449538e-2, -1.38776856032e-1, 1.99777106478e-1, -3.33329491539e-1])
+    y = hi.where(math.pi / 2, md.where(math.pi / 4, 0.0)) + y
+    return x.ne(x).where(x, x.eq(0).where(x, (x < 0).where(-y, y))).cast(out_dt)
 
   def elu(self, alpha=1.0) -> Self:
     """
@@ -1044,7 +1058,13 @@ class ElementwiseMixin(CreationMixin):
     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).sinh().numpy())
     ```
     """
-    return (self.exp() - self.neg().exp()) / 2
+    x = self.cast(least_upper_dtype(out_dt:=least_upper_float(self.dtype), dtypes.float32))
+    ex, half_ex = x._exp_abs()
+    ax, is_f64 = x.abs(), x.dtype == dtypes.float64
+    mag = (ax < (22.0 if is_f64 else 11.0)).where((ex - ex.reciprocal()) * 0.5, half_ex)
+    # e^x - e^-x cancels near 0, use the taylor series there
+    taylor = x * polyN(x.square(), [1/39916800, 1/362880, 1/5040, 1/120, 1/6, 1.0])
+    return x.ne(x).where(x, (ax < (0.05 if is_f64 else 1.0)).where(taylor, (x < 0).where(-mag, mag))).cast(out_dt)
 
   def cosh(self) -> Self:
     """
@@ -1056,7 +1076,21 @@ class ElementwiseMixin(CreationMixin):
     print(Tensor([-3., -2., -1., 0., 1., 2., 3.]).cosh().numpy())
     ```
     """
-    return (self.exp() + self.neg().exp()) / 2
+    x = self.cast(least_upper_dtype(out_dt:=least_upper_float(self.dtype), dtypes.float32))
+    ex, half_ex = x._exp_abs()
+    return x.ne(x).where(x, (x.abs() < (22.0 if x.dtype == dtypes.float64 else 11.0)).where((ex + ex.reciprocal()) * 0.5, half_ex)).cast(out_dt)
+
+  def _exp_abs(self) -> tuple[Self, Self]:
+    # returns (e^|x|, e^|x| / 2) for float32 or float64 x, as 2^k * e^r with ln2 split in two so r keeps its low bits
+    # k is capped so k * ln2_hi stays exact, past the cap e^r overflows like the result does. k has no gradient
+    is_f64 = self.dtype == dtypes.float64
+    max_k, ln2_hi, ln2_lo = (1024.0, 0.6931471803691238, 1.9082149292705877e-10) if is_f64 else (128.0, 0.693145751953125, 1.4286068203094172e-06)
+    k = (self.abs().minimum(720.0 if is_f64 else 92.0) * (1/math.log(2))).round()
+    er = (((self.abs() - k * ln2_hi) - k * ln2_lo) * (1/math.log(2))).exp2()
+    # e^|x| is only used below overflow, keep its 2^k finite so the masked gradient is not 0 * inf
+    # e^|x| / 2 is scaled by two powers of 2, so it is finite as long as sinh and cosh are
+    k1 = (k * 0.5).trunc()
+    return (k < max_k).where(k, max_k - 1.0).exp2() * er, (k1.exp2() * er) * (k - 1.0 - k1).exp2()
 
   def erf(self) -> Self:
     """
