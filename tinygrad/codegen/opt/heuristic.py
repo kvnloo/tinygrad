@@ -277,7 +277,6 @@ def matvec(k:Scheduler) -> Scheduler|None:
 
   # vector width: the widest vector the renderer loads that divides the axis and keeps every load aligned
   vec_bytes, lanes, cta = getenv("MV_VEC_BYTES", 16), getenv("MV_THREADS_PER_ROW", 32), getenv("MV_CTA_THREADS", 128)
-  if min(vec_bytes, lanes, cta) <= 0: return None
   widths = [v for v in k.ren.vector_widths(mat.dtype) if v*mat.dtype.itemsize <= vec_bytes]
   vec = next((v for v in widths if v > 0 and divisor%v == 0 and all(t is term or t.divides(v) is not None for t in terms)), 1)
   # the matrix's other reduce axes by stride (the next contiguous run first), then any other reduce axis
@@ -306,13 +305,11 @@ def matvec(k:Scheduler) -> Scheduler|None:
     chain = [ku]+mat_red
     thr = lanes//locals_along_reduce(chain, lanes)
     # rows per thread, only for full width matrix loads: enough that the vector bytes loaded per row don't exceed its matrix bytes
-    full = vec*mat.dtype.itemsize >= getenv("MV_LOAD_BYTES", 16)
-    cap = 1 if q8 else getenv("MV_ROWS_PER_THREAD", 4)
-    if cap <= 0: return None
-    rows = pow2_div(out_axes[0].vmax+1, min(cap, max(1, -(-vec_row//max(1, mat_row))))) if full else 1
+    full = vec*mat.dtype.itemsize >= (load_bytes:=getenv("MV_LOAD_BYTES", 16))
+    rows = pow2_div(out_axes[0].vmax+1, min(1 if q8 else 4, max(1, -(-vec_row//max(1, mat_row))))) if full else 1
     # narrow vectors (GGUF blocks are only 2 byte aligned) keep too few bytes in flight per thread: unroll the next blocks of the matrix
     for i,r in enumerate(chain):
-      if (n:=getenv("MV_LOAD_BYTES", 16)//(vec*mat.dtype.itemsize*rows)) > 1 and (d:=pow2_div(int(r.vmax+1), n)) > 1:
+      if (n:=load_bytes//(vec*mat.dtype.itemsize*rows)) > 1 and (d:=pow2_div(int(r.vmax+1), n)) > 1:
         chain[i] = split(r, d, AxisType.UPCAST)
         break
     n_ax = out_axes[0]

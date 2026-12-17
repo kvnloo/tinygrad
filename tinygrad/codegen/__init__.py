@@ -284,8 +284,8 @@ pm_implicit_barriers = PatternMatcher([
 CTA_STATS: dict[str, int] = {"eligible": 0, "declined": 0, "fallback": 0}
 
 def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
-  """TC_CTA_GUARD level: 0 any kernel (unguarded), 1 one STORE of a two-range ADD REDUCE of a product of two dense PARAM loads,
-  2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms),
+  """TC_CTA_GUARD level: 0 any kernel (unguarded), 1 and 2 one STORE of a pointwise epilogue (residual adds) over a two-range ADD REDUCE
+  of a product of two dense PARAM loads, 3 also pointwise operand prologues over dense loads (fused norms),
   4 also up to two REDUCEs sharing the output ranges (SwiGLU gate*up) and affine (non-dense, e.g. head-major) operand loads, for
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
   K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
@@ -296,10 +296,6 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   wrong schedule"""
   if level == 0: return True
   def bare(u:UOp) -> UOp: return u.src[0] if u.op is Ops.CAST else u
-  def dense(x:UOp, k:UOp) -> bool:
-    if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM: return False
-    if len(x.ranges) != 2 or k not in x.ranges or any(i.src[0].op is not Ops.CONST for i in x.ranges): return False
-    return any(x.src[1] is (i*j.src[0]+j).simplify() for i,j in itertools.permutations(x.ranges))
   def pointwise(u:UOp, stop:set[UOp], rngs:set) -> list[UOp]|None:
     # leaves of an elementwise tree (stopping at `stop`) if every load is a PARAM load over a subset of rngs, else None
     if u in stop or u.op is Ops.CONST: return [u]
@@ -312,14 +308,12 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
     return ret
   ss = [u for u in sink.toposort() if u.op is Ops.STORE]
   if len(ss) != 1 or len(ss[0].src) != 2: return False
-  if level == 1: rs = [bare(ss[0].src[1])]
-  else:
-    rs = [u for u in ss[0].src[1].toposort() if u.op is Ops.REDUCE]
-    if not (len(rs) == 1 or (level >= 4 and len(rs) == 2 and set(rs[0].ranges) == set(rs[1].ranges))): return False
-    if pointwise(ss[0].src[1], set(rs), set(rs[0].ranges)) is None: return False
-  return all(_gemm_reduce(r, ren, level, len(rs) > 1, dense, pointwise, bare) for r in rs)
+  rs = [u for u in ss[0].src[1].toposort() if u.op is Ops.REDUCE]
+  if not (len(rs) == 1 or (level >= 4 and len(rs) == 2 and set(rs[0].ranges) == set(rs[1].ranges))): return False
+  if pointwise(ss[0].src[1], set(rs), set(rs[0].ranges)) is None: return False
+  return all(_gemm_reduce(r, ren, level, len(rs) > 1, pointwise, bare) for r in rs)
 
-def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, bare) -> bool:
+def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, pointwise, bare) -> bool:
   # one ADD REDUCE over two output ranges and a K axis; level 4 also takes a K axis split in two by a head-major operand (k = h*hd+d)
   # and an N axis split in two by a head-major store of a projection (n = h*hd+d, the attention v projection)
   if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) in ((2, 3) if level >= 4 else (2,))): return False
@@ -334,9 +328,8 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
     return v.arg if v.op is Ops.CONST else None
   def kdense(x:UOp) -> bool:
     # a row-major [N, K] or [K, N] PARAM load, K the (possibly split) reduce axis and N one output range (a head-major pair of three)
-    if len(ks) == 1 and len(r.ranges) == 2: return dense(x, ks[0])
     if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM or set(ks) - set(x.ranges): return False
-    if not 1 <= len(os_:=[i for i in x.ranges if i not in ks]) < len(r.ranges): return False
+    if not 1 <= len(os_:=[i for i in x.ranges if i not in ks]) < len(r.ranges) or any(i.src[0].op is not Ops.CONST for i in os_): return False
     axes = os_ + ks
     pts = [{i: int(i is j) for i in axes} for j in [None, *axes]]
     pts += [{i: i.src[0].arg-1 for i in axes}, {i: i.src[0].arg//(n+2) for n, i in enumerate(axes)}]
