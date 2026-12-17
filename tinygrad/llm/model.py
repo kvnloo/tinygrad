@@ -6,7 +6,7 @@ from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device,
 from tinygrad.dtype import least_upper_dtype
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
-from tinygrad.renderer.cstyle import HIPRenderer
+from tinygrad.renderer.cstyle import CUDARenderer, HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
 from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, prod
 
@@ -26,6 +26,15 @@ def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
     return tuple(int(x) for x in t) if t is not None and t[0] in (9, 11, 12) and isinstance(Device[dev].renderer, HIPRenderer) else None
 
 def _amd_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _amd_target_cached(device) if SLOP else None
+@functools.cache
+def _nv_target_cached(device:str|tuple[str, ...]|None) -> int|None:
+  if device is None or isinstance(device, tuple): return None
+  with Context(ALLOW_DEVICE_USAGE=1):
+    r = Device[device].renderer
+    arch = str(getattr(getattr(r, "target", None), "arch", "") or "")
+    return int(arch[3:]) if isinstance(r, CUDARenderer) and re.fullmatch(r"sm_\d+", arch) and int(arch[3:]) >= 80 else None
+
+def _nv_target(device:str|tuple[str, ...]|None) -> int|None: return _nv_target_cached(device) if SLOP else None
 def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: return _amd_target(device) is not None
 
 def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:
@@ -154,6 +163,22 @@ class Linear(nn.Linear):
     if out is None: return None
     return (out if self.bias is None else out + _unview_float(self.bias).float()).cast(out_dt).reshape(*x.shape[:-1], self.out_features)
 
+  def _custom_nv(self, x:Tensor) -> Tensor|None:
+    if self.groups != 1 or not isinstance(x.numel(), int) or x.uop.axis is not None: return None
+    tokens, in_f, out_f, dev = int(prod(x.shape[:-1])), self.in_features, self.out_features, self.weight.device
+    if self.ggml_type is not None:
+      if self.ggml_type != 8 or self.packed is None or self.shard_axis is not None or tokens >= 16 or in_f % 1024 or out_f % 4: return None
+      if int(prod(self.packed.shape)) != out_f * in_f // 32 * 34: return None
+      out = _run_kernel("nv_q8_0_gemv", (tokens, out_f), dev, self.packed, x.float().contiguous().reshape(tokens, in_f),
+                        tokens=tokens, k_iters=in_f // 1024, out_features=out_f)
+    else:
+      if (w := _unview_float(self.weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None or w.uop.axis is not None: return None
+      if w.dtype != dtypes.float16 or tokens % 64 or out_f % 64 or in_f % 32: return None
+      out = _run_kernel("nv_gemm_f16", (tokens, out_f), dev, x.half().contiguous().reshape(tokens, in_f), w.contiguous(),
+                        m_tiles=tokens // 64, n_tiles=out_f // 64, k_iters=in_f // 32)
+    if out is None: return None
+    return (out if self.bias is None else out + self.bias.float()).cast(least_upper_dtype(self.weight.dtype, x.dtype)).reshape(*x.shape[:-1], out_f)
+
   def __call__(self, x:Tensor) -> Tensor:
     out = self._forward(x)
     return out if self.scale is None else out * self.scale
@@ -166,6 +191,9 @@ class Linear(nn.Linear):
       if self.ggml_type is None: self.set_quantized(self.weight)
       custom = self._custom_quant(x, target) if self.ggml_type in _QUANT_TYPES and self.packed is not None else self._custom_dense(x, target)
       if custom is not None: return custom
+    if self.use_custom_quant and _nv_target((self.packed if self.packed is not None else self.weight).device) is not None:
+      if self.ggml_type is None: self.set_quantized(self.weight)
+      if (custom := self._custom_nv(x)) is not None: return custom
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
@@ -788,6 +816,21 @@ class TransformerBlock(FFNBlock):
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring
     assert not ring or (len(start_pos) == 1 and x.max_shape[1] + sw <= ring), "chunk too big for the SWA ring cache"
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
+    # optional custom NVIDIA split-KV flash decode (T=1, causal, HEAD_DIM=128, GQA group <= 8)
+    if idx_mask is None and causal and not sw and not ring and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
+        and isinstance(T, int) and T == 1 and _nv_target(x.device) is not None:
+      kv, sp, (B_, H_, _, D_) = assigned_kv.transpose(0, 1), start_pos[0], (int(d) for d in q.shape)
+      hkv, n_phys = self.config.n_kv_heads, int(kv.shape[3])
+      if D_ == 128 and H_ % hkv == 0 and H_ // hkv in (1, 2, 4, 8) and n_phys % 64 == 0 and kv.uop.axis is None:
+        C_ = min(64, max(1, 512 // (B_ * H_)), ceildiv(n_phys, 128))
+        part = _run_kernel("nv_flash_decode", (B_, H_, C_, D_ + 2), x.device, q.half(), kv, sp if isinstance(sp, UOp) else UOp.const(int(sp)),
+                           B=B_, H_KV=hkv, G=H_ // hkv, n_blks=n_phys // 64, C=C_, valid_kv_offset=1)
+        if part is not None:
+          # merge split-KV chunks: part[..., :D] = acc, part[..., D] = running max (log2 domain), part[..., D+1] = denominator
+          w = (part[..., D_:D_+1] - part[..., D_:D_+1].max(2, keepdim=True)).exp2()
+          o = ((w * part[..., :D_]).sum(2, keepdim=True) / (w * part[..., D_+1:]).sum(2, keepdim=True)).cast(q.dtype)
+          o = o.transpose(1, 2).reshape(B, T, -1)
+          return self.attn_output(o if not self.config.attn_output_gate else (o * gate.sigmoid()))
     # optional custom flash attention speedup on the KV cache
     if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:

@@ -1,4 +1,4 @@
-"""slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
+"""slopkernels: optional AMD RDNA3/RDNA4/CDNA and NVIDIA sm_80+ templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
 import functools, hashlib, pathlib, uuid
@@ -12,7 +12,7 @@ from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, grap
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
 
-from slopkernels.src import amd as _amd, amd_gguf as _gguf
+from slopkernels.src import amd as _amd, amd_gguf as _gguf, nv as _nv
 
 _UIR_PM = PatternMatcher([
   (UPat(Ops.WHERE, dtype=dtypes.void, src=(UPat.var("c", dtype=dtypes.bool).logical_not(), UPat.var("t"), UPat.var("f"))),
@@ -356,6 +356,23 @@ def _b_indexer_topk() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
 
+# ***** NVIDIA sm_80+/sm_89 kernels (pure UOp, see src/nv.py) *****
+
+def _b_nv_q8_0_gemv() -> UOp:
+  tok, ki, outf = _t("tokens", 1, 16), _t("k_iters"), _t("out_features", 4)
+  return _nv.nv_q8_0_gemv_kernel(_p(0, (tok, outf), "f32"), _p(1, (outf * ki * 32 * 34,), "u8"), _p(2, (tok, ki * 1024), "f32"),
+                                 k_iters=ki, out_features=outf, tokens=tok)
+
+def _b_nv_gemm() -> UOp:
+  mt, nt, ki = _t("m_tiles"), _t("n_tiles"), _t("k_iters")
+  return _nv.nv_gemm_kernel(_p(0, (mt * 64, nt * 64), "f32"), _p(1, (mt * 64, ki * 32), "f16"), _p(2, (nt * 64, ki * 32), "f16"),
+                            m_tiles=mt, n_tiles=nt, k_iters=ki)
+
+def _b_nv_flash_decode() -> UOp:
+  B, HKV, G, nb, C, D = _t("B"), _t("H_KV"), _t("G", 1, 8), _t("n_blks"), _t("C", 1, 64), 128
+  return _nv.nv_flash_decode_kernel(_p(0, (B, HKV * G, C, D + 2), "f32"), _p(1, (B, HKV * G, 1, D), "f16"), _p(2, (2, B, HKV, nb * 64, D), "f16"),
+                                    kv_len=_v(3, "valid_kv_len") + _t("valid_kv_offset", 0), B=B, H_KV=HKV, C=C, G=G, D=D)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -368,6 +385,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
+  "nv_q8_0_gemv": _b_nv_q8_0_gemv, "nv_gemm_f16": _b_nv_gemm, "nv_flash_decode": _b_nv_flash_decode,
 }
 
 def _emit(name:str) -> str:
