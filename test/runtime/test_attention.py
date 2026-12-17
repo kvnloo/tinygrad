@@ -628,7 +628,8 @@ class TestFlashDecode(unittest.TestCase):
           q, k, v = (rng.standard_normal(sh).astype(np.float16) for sh in ((1, H, 1, 128), (1, Hkv, S, 128), (1, Hkv, S, 128)))
           k[:, :, lk:], v[:, :, lk:] = 0, 0  # _cache_prefix zeroes the padded keys
           mask = np.where(np.arange(S) < lk, 0, -np.inf).reshape(1, 1, 1, S).astype(np.float16)
-          out = flash_decode(Tensor(q), Tensor(k), Tensor(v), Tensor(mask), 32).numpy()
+          kv = (Tensor(z).reshape(1, Hkv, -1, 8, 32, 128) for z in (k, v))  # (B,Hkv,L,R,S,D) rows, as _cache_prefix splits them
+          out = flash_decode(Tensor(q), *kv, Tensor(mask)).numpy()
           q64, k64, v64 = (z.astype(np.float64).repeat(H // Hkv, 1) if z is not q else z.astype(np.float64) for z in (q, k, v))
           sc = q64 @ k64.transpose(0, 1, 3, 2) / math.sqrt(128) + mask
           ref = (np.exp(sc - sc.max(-1, keepdims=True)) / np.exp(sc - sc.max(-1, keepdims=True)).sum(-1, keepdims=True)) @ v64

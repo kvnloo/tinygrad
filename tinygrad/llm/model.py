@@ -271,27 +271,31 @@ def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:
   stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
   return Tensor(cache.uop.after(*stores))
 
-def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int, align:int=0) -> Tensor:
-  end = ssimplify(smax(start_pos) + n_tokens) if not align else (smax(start_pos) + n_tokens + align - 1) // align * align
-  cache = cache.shrink(tuple((0, end) if i == dim else None for i in range(cache.ndim)))
+def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int, align:int=0, split:tuple[int, ...]=()) -> Tensor:
+  # split reshapes the cache axis to (rows, *split) while its length is still constant, then keeps a prefix of whole rows (align must be a
+  # multiple of prod(split)): no index into the prefix divides by its symbolic length
+  end = ssimplify(smax(start_pos) + n_tokens) if not align else (smax(start_pos) + n_tokens + align - 1) // align * (align // prod(split))
+  cache = cache.reshape(*cache.shape[:dim], -1, *split, *cache.shape[dim+1:]).shrink_to(*cache.shape[:dim], end, *split, *cache.shape[dim+1:])
   if len(start_pos) > 1 or align:
-    keys = Tensor.arange(end).reshape(tuple(end if i == dim else 1 for i in range(cache.ndim)))
     ends = (Tensor.stack(*(Tensor(p) for p in start_pos)) + Tensor(n_tokens)).reshape(len(start_pos), *((1,) * (cache.ndim-1)))
-    cache = (keys < ends).where(cache, 0)  # future entries can be uninitialized, including NaNs
+    # future entries can be uninitialized, including NaNs
+    cache = (Tensor.arange(end * prod(split)).reshape(end, *split, *(1,) * (cache.ndim - dim - len(split) - 1)) < ends).where(cache, 0)
   return cache
 
-def flash_decode(q:Tensor, k:Tensor, v:Tensor, mask:Tensor, splits:int) -> Tensor:
+def flash_decode(q:Tensor, k:Tensor, v:Tensor, mask:Tensor) -> Tensor:
   # one-token GQA decode attention, split along the keys so every (kv head, chunk) pair is its own reduction, shared by that kv head's
   # query group. Each chunk keeps its max, its sum of exponentials and its weighted values in float32, then an exact log-sum-exp
-  # combine merges the chunks. k and v are (B,Hkv,S,D) with S a multiple of splits; mask is the additive (B or 1,1,1,S) mask
-  (B, H, _, D), Hkv = q.shape, k.shape[1]
-  k, v = (z.reshape(B, Hkv, 1, splits, -1, D).float() for z in (k, v))
-  s = (q.reshape(B, Hkv, H // Hkv, 1, 1, D).float().contiguous() * k).sum(-1) / math.sqrt(D) + mask.float().reshape(*mask.shape[:3], splits, -1)
+  # combine merges the chunks. k and v are (B,Hkv,L,R,S,D): key l*R*S+r*S+c is in chunk c, so the symbolic L is the outermost axis of
+  # every intermediate and no index divides by it, and each chunk's weighted values are R partial sums over L, R*S reductions per kv
+  # head to fill the GPU. mask is the additive (B or 1,1,1,L*R*S) mask
+  (B, H, _, D), Hkv, mask = q.shape, k.shape[1], mask.reshape(*mask.shape[:3], *k.shape[2:5])
+  k, v = (z.permute(2, 0, 1, 3, 4, 5).unsqueeze(3).float() for z in (k, v))
+  s = (q.reshape(1, B, Hkv, H // Hkv, 1, 1, D).float().contiguous() * k).sum(-1) / math.sqrt(D) + mask.float().permute(3, 0, 1, 2, 4, 5)
   # m is each chunk's max, kept finite: a chunk entirely past start_pos is all -inf, and its exps must be 0, not nan. w rescales each
-  # chunk from its own max to the global max. The per-chunk sums are contiguous so the chunks reduce in parallel, before the combine
-  p, w = (s - (m := s.max(-1, keepdim=True).maximum(-1e30))).exp(), (m - m.max(-2, keepdim=True)).exp()
-  num, den = (w * (p.unsqueeze(-1) * v).sum(-2).contiguous()).sum(-2), (w * p.sum(-1, keepdim=True).contiguous()).sum(-2)
-  return (num / den).reshape(B, H, 1, D).cast(q.dtype)
+  # chunk from its own max to the global max. The partial sums are contiguous so they reduce in parallel, before the combine
+  p, w = (s - (m := s.max(0).max(-2, keepdim=True).maximum(-1e30))).exp(), (m - m.max(-1, keepdim=True)).exp()
+  num, den = (w.unsqueeze(-1) * (p.unsqueeze(-1) * v).sum(0).contiguous()).sum((-3, -2)), (w * p.sum(0).contiguous()).sum((-2, -1))
+  return (num / den.unsqueeze(-1)).reshape(B, H, 1, D).cast(q.dtype)
 
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
   if sink is not None:
@@ -821,11 +825,13 @@ class TransformerBlock(FFNBlock):
     # without attention sinks, and if the cache length allows, flash_decode also splits them into DECODE_SPLITS chunks of that multiple
     sp = 0 if hasattr(self, 'attn_sinks') or self.cache_kv.shape[3] % (DECODE_KV_ALIGN.value * DECODE_SPLITS.value or 1) else DECODE_SPLITS.value
     pad = al if (al := DECODE_KV_ALIGN.value * (sp or 1)) and idx_mask is None and resolve(T == 1, False) and self.cache_kv.shape[3] % al == 0 else 0
-    assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3, pad)).transpose(0, 1)
-    k, v = assigned_kv[0], assigned_kv[1]
+    # flash_decode takes the keys as (L, R, DECODE_SPLITS) rows of the cache, R partial sums per chunk with R | DECODE_KV_ALIGN
+    split = (math.gcd(8, DECODE_KV_ALIGN.value), sp) if pad and sp and not ring else ()
+    k, v = (kv := (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3, pad, split)).transpose(0, 1))[0], kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else Tensor.arange(k.shape[2]) if pad else None))
-    attn = flash_decode(q, k, v, unwrap(mask), sp) if pad and sp else \
+            _causal_mask(x, start_pos, sw, causal,
+                         k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else Tensor.arange(k.shape[2] * prod(split)) if pad else None))
+    attn = flash_decode(q, k, v, unwrap(mask)) if split else \
       sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
