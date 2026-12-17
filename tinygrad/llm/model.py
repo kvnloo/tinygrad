@@ -8,7 +8,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, DECODE_SKV, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.helpers import SLOP, DECODE_KV_ALIGN, unwrap, round_up, ceildiv, get_child, prod
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -271,26 +271,14 @@ def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:
   stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
   return Tensor(cache.uop.after(*stores))
 
-def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -> Tensor:
-  end = ssimplify(smax(start_pos) + n_tokens)
+def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int, align:int=0) -> Tensor:
+  end = ssimplify(smax(start_pos) + n_tokens) if not align else (smax(start_pos) + n_tokens + align - 1) // align * align
   cache = cache.shrink(tuple((0, end) if i == dim else None for i in range(cache.ndim)))
-  if len(start_pos) > 1:
+  if len(start_pos) > 1 or align:
     keys = Tensor.arange(end).reshape(tuple(end if i == dim else 1 for i in range(cache.ndim)))
     ends = (Tensor.stack(*(Tensor(p) for p in start_pos)) + Tensor(n_tokens)).reshape(len(start_pos), *((1,) * (cache.ndim-1)))
     cache = (keys < ends).where(cache, 0)  # future entries can be uninitialized, including NaNs
   return cache
-
-def splitkv_decode(q:Tensor, kv:Tensor, sp:int|UOp, ch:int) -> Tensor:
-  # one causal query over a (2,B,Hkv,N,D) cache: chunk keys [0, sp] by ch so the reduction is parallel over chunks, then merge the partials
-  (B, H, _, D), Hkv, nc = q.shape, kv.shape[2], (sp + ch) // ch
-  k, v = (z.shrink((None, None, (0, nc*ch), None)).reshape(B, Hkv, 1, nc, ch, D).float() for z in (kv[0], kv[1]))
-  valid = Tensor.arange(nc*ch).reshape(nc, ch) <= Tensor(sp)  # keys past sp can be uninitialized, including NaNs, so mask both k and v
-  s = valid.where((q.reshape(B, Hkv, H // Hkv, 1, 1, D).float() * k).sum(-1) * (1 / math.sqrt(D)), -math.inf).contiguous()
-  m = s.max(-1)  # (B,Hkv,G,nc): every chunk has a valid key
-  p = (s - m.unsqueeze(-1)).exp()
-  a = (m - m.max(-1, keepdim=True)).exp()
-  o = (a.unsqueeze(-1) * (p.unsqueeze(-1) * valid.unsqueeze(-1).where(v, 0)).sum(-2)).sum(-2) / (a * p.sum(-1)).sum(-1).unsqueeze(-1)
-  return o.reshape(B, H, 1, D).cast(q.dtype)
 
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
   if sink is not None:
@@ -816,14 +804,12 @@ class TransformerBlock(FFNBlock):
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    if (ch := DECODE_SKV.value) and idx_mask is None and causal and not sw and not ring and not hasattr(self, 'attn_sinks') \
-        and len(start_pos) == 1 and resolve(T == 1, False) and self.cache_kv.shape[3] % ch == 0:
-      attn = splitkv_decode(q, assigned_kv.transpose(0, 1), start_pos[0], ch).transpose(1, 2).reshape(B, T, -1)
-      return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
+    # a one-token decode reduces over start_pos+1 keys, which no GROUP opt divides: pad the keys to a multiple of DECODE_KV_ALIGN, masked
+    pad = al if (al := DECODE_KV_ALIGN.value) and idx_mask is None and resolve(T == 1, False) and self.cache_kv.shape[3] % al == 0 else 0
+    assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3, pad)).transpose(0, 1)
     k, v = assigned_kv[0], assigned_kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else None))
+            _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else Tensor.arange(k.shape[2]) if pad else None))
     attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))

@@ -1,11 +1,11 @@
 import unittest, math
 import numpy as np
-from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
+from tinygrad import Tensor, dtypes, nn, UOp, TinyJit, Context
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention, splitkv_decode, Transformer,
+  sink_attention, Transformer,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -593,36 +593,29 @@ class TestDSpark(unittest.TestCase):
     np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
 
-class TestSplitKVDecode(unittest.TestCase):
-  B, HKV, G, D, N, CH = 1, 2, 3, 8, 64, 16
-  def _ref(self, q:Tensor, kv:Tensor, p:int) -> np.ndarray:
-    return q.scaled_dot_product_attention(kv[0, :, :, :p+1], kv[1, :, :, :p+1], enable_gqa=True).float().numpy()
+class TestDecodeKVAlign(unittest.TestCase):
+  def test_aligned_decode_matches_unaligned(self):
+    for sw, causal in ((0, True), (6, True), (0, False)):
+      with self.subTest(sliding_window=sw, causal=causal): self._check(sw, causal)
 
-  def _inputs(self):
+  def _check(self, sw:int, causal:bool):
+    cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=32, sliding_window=sw, causal=causal)
+    block, sp = TransformerBlock(cfg), UOp.variable("start_pos", 0, 31)
     Tensor.manual_seed(0)
-    return (Tensor.randn(self.B, self.HKV*self.G, 1, self.D, dtype=dtypes.half).realize(),
-            Tensor.randn(2, self.B, self.HKV, self.N, self.D, dtype=dtypes.half).realize())
-
-  def test_matches_sdpa_at_chunk_edges(self):
-    q, kv = self._inputs()
-    sp = UOp.variable("sp", 0, self.N-1)
-    for p in (0, 1, self.CH-1, self.CH, 37, self.N-1):
-      np.testing.assert_allclose(splitkv_decode(q, kv, sp.bind(p), self.CH).float().numpy(), self._ref(q, kv, p), atol=2e-3, rtol=2e-3)
-
-  def test_jit_replay_symbolic_position(self):
-    q, kv = self._inputs()
-    sp = UOp.variable("sp", 0, self.N-1)
-    jit = TinyJit(lambda q, kv, p: splitkv_decode(q, kv, p, self.CH).realize())
-    for p in (5, 20, 40, self.N-1, 17, 0):
-      np.testing.assert_allclose(jit(q, kv, sp.bind(p)).float().numpy(), self._ref(q, kv, p), atol=2e-3, rtol=2e-3)
-
-  def test_ignores_uninitialized_future_keys(self):
-    q, kv = self._inputs()
-    poisoned = kv.numpy().copy()
-    poisoned[:, :, :, 21:] = np.nan
-    out = splitkv_decode(q, Tensor(poisoned), UOp.variable("sp", 0, self.N-1).bind(20), self.CH).float().numpy()
-    self.assertTrue(np.isfinite(out).all())
-    np.testing.assert_allclose(out, self._ref(q, kv, 20), atol=2e-3, rtol=2e-3)
+    x = Tensor.randn(1, 1, 8).realize()
+    block._init_state(x)
+    cache = np.random.default_rng(0).standard_normal(block.cache_kv.shape).astype(np.float32)
+    cache[:, :, :, 20:] = np.nan  # the aligned prefix reaches these never-written slots; they must not leak into the output
+    block.cache_kv.assign(Tensor(cache).cast(block.cache_kv.dtype)).realize()
+    jits = {al: TinyJit(lambda x, p: block._attention(x, (p,)).realize()) for al in (16, 0)}
+    for p in (0, 5, 15, 16, 17, 19, 3):
+      outs = []
+      for al, jit in jits.items():
+        with Context(DECODE_KV_ALIGN=al): outs.append(jit(x, sp.bind(p)).numpy())
+      self.assertTrue(np.isfinite(outs[0]).all())
+      np.testing.assert_allclose(outs[0], outs[1], atol=1e-5, rtol=1e-5)
+    self.assertEqual([j.cnt for j in jits.values()], [7, 7])
 
 class TestDecodePastContext(unittest.TestCase):
   def test_position_past_max_context_raises(self):

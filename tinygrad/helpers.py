@@ -252,9 +252,9 @@ USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_
 # TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA through the O17 cp.async/ldmatrix pipeline, CUDA sm_80+
 TC_CTA_SMEM = ContextVar("TC_CTA_SMEM", 0)
 TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
-TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
-TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
-TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM): 2D Group-M L2 CTA swizzle width (0 = off)
+# O17 (TC_CTA_SMEM): TC_CTA_LDM 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads; TC_CTA_SWIZZLE 1 = XOR bank-conflict-free
+# smem swizzle, 0 = +16B pad; TC_CTA_GRID_SWIZZLE = 2D Group-M L2 CTA swizzle width (0 = off)
+TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_LDM", 1), ContextVar("TC_CTA_SWIZZLE", 1), ContextVar("TC_CTA_GRID_SWIZZLE", 8)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
@@ -298,13 +298,11 @@ CHECK_OOB = ContextVar("CHECK_OOB", 0)
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
+GGUF_Q8_SCHEDULE, GGUF_Q8_ALIGNED, W3A = ContextVar("GGUF_Q8_SCHEDULE", 0), ContextVar("GGUF_Q8_ALIGNED", 0), ContextVar("W3A", 0)
+MV_REUSE, MV_MAX_BATCH = ContextVar("MV_REUSE", 8), ContextVar("MV_MAX_BATCH", -1)
+# >0: a one-token decode pads its KV prefix to a multiple of this many keys (masked), so the attention reductions can split into GROUPs
+DECODE_KV_ALIGN = ContextVar("DECODE_KV_ALIGN", 16)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
-GGUF_Q8_SCHEDULE = ContextVar("GGUF_Q8_SCHEDULE", 0)
-GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_ALIGNED", 0)
-W3A = ContextVar("W3A", 0)
-DECODE_SKV = ContextVar("DECODE_SKV", 0)  # >0: T==1 decode attention reduces the KV cache in parallel chunks of this many keys
-MV_REUSE = ContextVar("MV_REUSE", 8)
-MV_MAX_BATCH = ContextVar("MV_MAX_BATCH", -1)
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
 USE_ATOMICS = ContextVar("USE_ATOMICS", 0)
