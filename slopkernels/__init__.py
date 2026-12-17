@@ -359,13 +359,18 @@ def _b_indexer_topk() -> UOp:
 # ***** NVIDIA sm_80+/sm_89 kernels (pure UOp, see src/nv.py) *****
 
 def _b_nv_q8_0_gemv() -> UOp:
-  tok, ki, outf = _t("tokens", 1, 16), _t("k_iters"), _t("out_features", 4)
-  return _nv.nv_q8_0_gemv_kernel(_p(0, (tok, outf), "f32"), _p(1, (outf * ki * 32 * 34,), "u8"), _p(2, (tok, ki * 1024), "f32"),
+  tok, ki, outf = _t("tokens", 1, 16), _t("k_iters"), _t("out_features", 32)
+  return _nv.nv_q8_0_gemv_kernel(_p(0, (tok, outf), "f32"), _p(1, (outf * ki * 2176,), "u8"), _p(2, (tok, ki * 2048), "f32"),
                                  k_iters=ki, out_features=outf, tokens=tok)
+
+def _b_nv_f16_gemv() -> UOp:
+  tok, ki, outf = _t("tokens", 1, 16), _t("k_iters"), _t("out_features", 8)
+  return _nv.nv_f16_gemv_kernel(_p(0, (tok, outf), "f32"), _p(1, (outf * ki * 256,), "f16"), _p(2, (tok, ki * 256), "f16"),
+                                k_iters=ki, out_features=outf, tokens=tok)
 
 def _b_nv_gemm() -> UOp:
   mt, nt, ki = _t("m_tiles"), _t("n_tiles"), _t("k_iters")
-  return _nv.nv_gemm_kernel(_p(0, (mt * 64, nt * 64), "f32"), _p(1, (mt * 64, ki * 32), "f16"), _p(2, (nt * 64, ki * 32), "f16"),
+  return _nv.nv_gemm_kernel(_p(0, (mt * 128, nt * 128), "f32"), _p(1, (mt * 128, ki * 32), "f16"), _p(2, (nt * 128, ki * 32), "f16"),
                             m_tiles=mt, n_tiles=nt, k_iters=ki)
 
 def _b_nv_flash_decode() -> UOp:
@@ -385,7 +390,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
-  "nv_q8_0_gemv": _b_nv_q8_0_gemv, "nv_gemm_f16": _b_nv_gemm, "nv_flash_decode": _b_nv_flash_decode,
+  "nv_q8_0_gemv": _b_nv_q8_0_gemv, "nv_f16_gemv": _b_nv_f16_gemv, "nv_gemm_f16": _b_nv_gemm, "nv_flash_decode": _b_nv_flash_decode,
 }
 
 def _emit(name:str) -> str:

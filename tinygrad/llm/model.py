@@ -167,15 +167,20 @@ class Linear(nn.Linear):
     if self.groups != 1 or not isinstance(x.numel(), int) or x.uop.axis is not None: return None
     tokens, in_f, out_f, dev = int(prod(x.shape[:-1])), self.in_features, self.out_features, self.weight.device
     if self.ggml_type is not None:
-      if self.ggml_type != 8 or self.packed is None or self.shard_axis is not None or tokens >= 16 or in_f % 1024 or out_f % 4: return None
+      if self.ggml_type != 8 or self.packed is None or self.shard_axis is not None or tokens >= 16 or in_f % 2048 or out_f % 32: return None
       if int(prod(self.packed.shape)) != out_f * in_f // 32 * 34: return None
       out = _run_kernel("nv_q8_0_gemv", (tokens, out_f), dev, self.packed, x.float().contiguous().reshape(tokens, in_f),
-                        tokens=tokens, k_iters=in_f // 1024, out_features=out_f)
+                        tokens=tokens, k_iters=in_f // 2048, out_features=out_f)
     else:
       if (w := _unview_float(self.weight)).uop.op is Ops.CAST or w.uop.contiguous_view() is None or w.uop.axis is not None: return None
-      if w.dtype != dtypes.float16 or tokens % 64 or out_f % 64 or in_f % 32: return None
-      out = _run_kernel("nv_gemm_f16", (tokens, out_f), dev, x.half().contiguous().reshape(tokens, in_f), w.contiguous(),
-                        m_tiles=tokens // 64, n_tiles=out_f // 64, k_iters=in_f // 32)
+      if w.dtype != dtypes.float16: return None
+      if tokens < 16 and out_f % 8 == 0 and in_f % 256 == 0:
+        out = _run_kernel("nv_f16_gemv", (tokens, out_f), dev, w.contiguous().reshape(-1), x.half().contiguous().reshape(tokens, in_f),
+                          tokens=tokens, k_iters=in_f // 256, out_features=out_f)
+      # 128x128 tensor-core tiles; sm_89 (L4) keeps the default path unless NV_GEMM_SM89=1 (not certified there)
+      elif tokens % 128 or out_f % 128 or in_f % 32 or (_nv_target(dev) == 89 and not getenv("NV_GEMM_SM89")): return None
+      else: out = _run_kernel("nv_gemm_f16", (tokens, out_f), dev, x.half().contiguous().reshape(tokens, in_f), w.contiguous(),
+                              m_tiles=tokens // 128, n_tiles=out_f // 128, k_iters=in_f // 32)
     if out is None: return None
     return (out if self.bias is None else out + self.bias.float()).cast(least_upper_dtype(self.weight.dtype, x.dtype)).reshape(*x.shape[:-1], out_f)
 
@@ -822,7 +827,7 @@ class TransformerBlock(FFNBlock):
       kv, sp, (B_, H_, _, D_) = assigned_kv.transpose(0, 1), start_pos[0], (int(d) for d in q.shape)
       hkv, n_phys = self.config.n_kv_heads, int(kv.shape[3])
       if D_ == 128 and H_ % hkv == 0 and H_ // hkv in (1, 2, 4, 8) and n_phys % 64 == 0 and kv.uop.axis is None:
-        C_ = min(64, max(1, 512 // (B_ * H_)), ceildiv(n_phys, 128))
+        C_ = min(64, max(1, 512 // (B_ * hkv)), ceildiv(n_phys, 128))  # CTA = (b, kv head, chunk) serves all G query heads
         part = _run_kernel("nv_flash_decode", (B_, H_, C_, D_ + 2), x.device, q.half(), kv, sp if isinstance(sp, UOp) else UOp.const(int(sp)),
                            B=B_, H_KV=hkv, G=H_ // hkv, n_blks=n_phys // 64, C=C_, valid_kv_offset=1)
         if part is not None:
