@@ -323,9 +323,10 @@ def prepare_rangeify(sink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_views+earliest_rewrites, bottom_up=True, name="earliest rewrites")
   # TC_CTA_GUARD >= 10 (O35D): a GEMM realized for one consumer (materialize_gemm_prologue) is read from that buffer by all of them, not
   # fused into (and recomputed by) the others again: guard 9 ran the forward w2, LM-head dX and FFN dX GEMMs twice (570M vs 428M HMMA).
-  # Rebuilt bottom up: substitute would also rewrite the GEMM under its own STAGE, and a consumer may reach it through a rebuilt operand
+  # Rebuilt bottom up: substitute would also rewrite the GEMM under its own STAGE, and a consumer may reach it through a rebuilt operand.
+  # toposort does not enter CALL bodies (a multi device all-reduce): a body is its own function over PARAMs and is kept as is
   staged, new = {u.src[0]:u.arg for u in tsink.toposort() if u.op is Ops.STAGE and len(u.src) == 1 and u.src[0].op is Ops.REDUCE}, dict[UOp, UOp]()
   for u in tsink.toposort() if staged and TC_CTA_GUARD.value >= 10 else ():
-    n = new[u.src[0]] if u.op is Ops.STAGE and u.src[0] in staged else u.replace(src=tuple(new[s] for s in u.src))
+    n = new[u.src[0]] if u.op is Ops.STAGE and u.src[0] in staged else u.replace(src=tuple(new.get(s, s) for s in u.src))
     new[u] = n.stage(arg=staged[u]) if u in staged else n
   return new.get(tsink, tsink)
