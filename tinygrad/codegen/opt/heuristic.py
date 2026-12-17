@@ -235,11 +235,11 @@ def matvec(k:Scheduler) -> Scheduler|None:
   the next blocks of the matrix instead, since extra rows there cost more parallelism than they save.
   Returns None if the kernel isn't a matvec. """
   if not (k.ren.has_local and k.ren.has_shared and getenv("MV", 1)) or len(k.reduceops) != 1 or k.reduceop is None: return None
-  if k.reduceop.arg[0] is not Ops.ADD or not all(isinstance(s, int) for s in k.full_shape): return None
+  if k.reduceop.arg[0] is not Ops.ADD: return None
   red, rngs = k.reduce_ranges, k.rngs
   # the reduced expression must be elementwise over loads
   expr = k.reduceop.src[0].toposort(gate=lambda u: u.op is not Ops.INDEX)
-  if any(u.op not in GroupOp.Elementwise|{Ops.CONST, Ops.RANGE} for u in expr): return None
+  if any(u.op not in GroupOp.Elementwise|{Ops.CONST, Ops.RANGE, Ops.PARAM, Ops.STACK} for u in expr): return None
   loads = dedup(s for u in expr for s in u.src if s.op is Ops.INDEX)
   if any(r not in rngs for u in loads for r in u.ranges): return None
   # the matrix is the biggest load that uses both output and reduce ranges
@@ -262,7 +262,7 @@ def matvec(k:Scheduler) -> Scheduler|None:
   def row_bytes(u:UOp) -> int: return prod(r.vmax+1 for r in u.ranges if r not in rows_of)*u.dtype.itemsize
   vec_row = sum(row_bytes(u) for u in loads if not any(r in rows_of for r in u.ranges))
   mat_row = sum(row_bytes(u) for u in loads if any(r in rows_of for r in u.ranges))
-  if red_sz < getenv("MV_MIN_REDUCE", 256) or out_sz*red_sz < getenv("MV_MIN_ELEMS", 1<<16): return None
+  if red_sz < getenv("MV_MIN_REDUCE", 128) or out_sz*red_sz < getenv("MV_MIN_ELEMS", 1<<16): return None
   # a matvec has (almost) no output axes the matrix doesn't index: with M rows of activations (prefill, M > MV_MAX_BATCH) this is a
   # GEMM whose matrix reuse belongs to tensor cores / the tiled upcast+local path below, and matvec would restream the matrix M times
   if not _mv_batch_ok(prod(r.vmax+1 for r in rngs if r not in red and r not in mat.ranges)): return None

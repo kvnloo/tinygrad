@@ -286,7 +286,7 @@ def flash_decode(q:Tensor, k:Tensor, v:Tensor, mask:Tensor, splits:int) -> Tenso
   # combine merges the chunks. k and v are (B,Hkv,S,D) with S a multiple of splits; mask is the additive (B or 1,1,1,S) mask
   (B, H, _, D), Hkv = q.shape, k.shape[1]
   k, v = (z.reshape(B, Hkv, 1, splits, -1, D).float() for z in (k, v))
-  s = (q.reshape(B, Hkv, H // Hkv, 1, 1, D).float() * k).sum(-1) / math.sqrt(D) + mask.float().reshape(*mask.shape[:3], splits, -1)
+  s = (q.reshape(B, Hkv, H // Hkv, 1, 1, D).float().contiguous() * k).sum(-1) / math.sqrt(D) + mask.float().reshape(*mask.shape[:3], splits, -1)
   # m is each chunk's max, kept finite: a chunk entirely past start_pos is all -inf, and its exps must be 0, not nan. w rescales each
   # chunk from its own max to the global max. The per-chunk sums are contiguous so the chunks reduce in parallel, before the combine
   p, w = (s - (m := s.max(-1, keepdim=True).maximum(-1e30))).exp(), (m - m.max(-2, keepdim=True)).exp()
