@@ -190,5 +190,21 @@ class TestLinearizerRewrite(unittest.TestCase):
     rngs, ends = [u for u in uops if u.op is Ops.RANGE], [u for u in uops if u.op is Ops.END]
     self.assertEqual([e.src[1] for e in ends], rngs[::-1])
 
+class TestFlatElementwiseLocalSize(unittest.TestCase):
+  def test_1d_flat_elementwise_uses_128_threads(self):
+    from unittest import mock
+    from tinygrad.codegen import to_program, to_program_cache
+    from tinygrad.helpers import Target
+    from tinygrad.renderer.cstyle import CUDARenderer
+    with mock.patch("tinygrad.runtime.support.compiler_cuda.NVRTCCompiler", **{"return_value.compile_cached.return_value": b""}):
+      ren = CUDARenderer(Target("CUDA", arch="sm_80"))
+    def render_src(t):
+      to_program_cache.clear()
+      return next(u.arg for u in to_program(t.schedule_linear().src[0].src[0], ren).src if u.op is Ops.SOURCE)
+    src128 = render_src(Tensor.empty(4096 * 4096, dtype=dtypes.float32) + Tensor.empty(4096 * 4096, dtype=dtypes.float32))
+    self.assertIn("__launch_bounds__(128)", src128)
+    src64 = render_src(Tensor.empty(256, dtype=dtypes.float32) + Tensor.empty(256, dtype=dtypes.float32))
+    self.assertIn("__launch_bounds__(64)", src64)
+
 if __name__ == '__main__':
   unittest.main()
