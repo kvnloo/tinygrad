@@ -8,7 +8,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.helpers import SLOP, LLM_PREFILL_TC, unwrap, round_up, ceildiv, get_child, prod
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -161,6 +161,13 @@ class Linear(nn.Linear):
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
+    if LLM_PREFILL_TC and resolve(prod(x.shape[:-1]) >= 16):
+      # O30: a prefill projection is a half (or bf16) tensor core GEMM, not an f32 GEMM the tensor cores can't run: an f32 activation (the
+      # norm output) is realized in half once and shared by the q/k/v and gate/up siblings, and a decoded weight (a GGUF quant expression,
+      # f32) is realized in half once per prefill so the GEMM reads it as a plain operand too. Dense f32 weights keep the f32 GEMM
+      w = self.weight.cast(dtypes.half).contiguous() if any(u.op is Ops.MUL for u in self.weight.uop.toposort()) else self.weight
+      if w.dtype in (dtypes.half, dtypes.bfloat16) and x.dtype in (dtypes.float, w.dtype):
+        return (x if x.dtype == w.dtype else x.cast(w.dtype).contiguous()).linear(w.transpose(), self.bias)
     return super().__call__(x)
 
 class ExpertWeights:
@@ -243,8 +250,9 @@ def gated_activation(gate:Tensor, up:Tensor, config:TransformerConfig) -> Tensor
   alpha, limit, up_bias, situ = config.swiglu_alpha, config.swiglu_limit, config.swiglu_up_bias, config.situ
   if situ is not None: return (gate / situ[0]).tanh() * situ[0] * gate.sigmoid() * (up / situ[1]).tanh() * situ[1]
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
-  # TODO: remove the need for this contiguous
-  return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+  # TODO: remove the need for this contiguous (decode). O30: prefill keeps gate*up as one two-REDUCE tensor core GEMM (TC_CTA_GUARD >= 4)
+  act = (gate * alpha).sigmoid()
+  return gate * (act if LLM_PREFILL_TC and resolve(prod(gate.shape[:-1]) >= 16) else act.contiguous()) * (up + up_bias)
 
 def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=False) -> Tensor:
   # rotates freqs_cis.shape[-1] dims of x: the leading dims by default, the trailing dims if last=True
@@ -775,6 +783,7 @@ class TransformerBlock(FFNBlock):
     freqs = Tensor.stack(*(self.freqs_cis[p:p+T] for p in start_pos))
     q = apply_rope(q[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(q[..., self.config.rope_dim:], dim=-1)
     k = apply_rope(k[..., :self.config.rope_dim], freqs, self.config.rope_interleave).cat(k[..., self.config.rope_dim:], dim=-1)
+    if LLM_PREFILL_TC and q.dtype != v.dtype and resolve(T >= 16): q = q.cast(v.dtype)  # O30: attention GEMMs in the cache dtype
 
     # NOTE: we don't want to change self.cache_kv, the function API doesn't support this well
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring

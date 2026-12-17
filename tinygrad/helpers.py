@@ -250,11 +250,12 @@ WINO, CAPTURING, NO_COLOR = ContextVar("WINO", 0), ContextVar("CAPTURING", 1), C
 TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 1), ContextVar("TC_MIN_GLOBALS", 0)
 # TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA through the O17 cp.async/ldmatrix pipeline, CUDA sm_80+
-TC_CTA_SMEM = ContextVar("TC_CTA_SMEM", 0)
-TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
-TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
-TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
-TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM): 2D Group-M L2 CTA swizzle width (0 = off)
+# TC_CTA_GUARD: kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
+# LLM_PREFILL_TC (O30): tinygrad.llm prefill projections and attention as half tensor core GEMMs, so TC_CTA_SMEM can stage them
+TC_CTA_SMEM, TC_CTA_GUARD, LLM_PREFILL_TC = ContextVar("TC_CTA_SMEM", 0), ContextVar("TC_CTA_GUARD", 2), ContextVar("LLM_PREFILL_TC", 0)
+# O17 (TC_CTA_SMEM): TC_CTA_LDM 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads; TC_CTA_SWIZZLE 1 = XOR bank-conflict-free
+# smem swizzle, 0 = +16B pad; TC_CTA_GRID_SWIZZLE 2D Group-M L2 CTA swizzle width (0 = off)
+TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_LDM", 1), ContextVar("TC_CTA_SWIZZLE", 1), ContextVar("TC_CTA_GRID_SWIZZLE", 8)
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
@@ -298,12 +299,11 @@ CHECK_OOB = ContextVar("CHECK_OOB", 0)
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
+# GGUF Q8_0 as split half scales and int8 values (GGUF_Q8_ALIGNED) and its matvec schedule (GGUF_Q8_SCHEDULE)
+GGUF_Q8_SCHEDULE, GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_SCHEDULE", 0), ContextVar("GGUF_Q8_ALIGNED", 0)
+# W3A matvec: MV_REUSE activation rows share one matrix load, at most MV_MAX_BATCH rows (-1 = MV_REUSE) are a matvec
+W3A, MV_REUSE, MV_MAX_BATCH = ContextVar("W3A", 0), ContextVar("MV_REUSE", 8), ContextVar("MV_MAX_BATCH", -1)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
-GGUF_Q8_SCHEDULE = ContextVar("GGUF_Q8_SCHEDULE", 0)
-GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_ALIGNED", 0)
-W3A = ContextVar("W3A", 0)
-MV_REUSE = ContextVar("MV_REUSE", 8)
-MV_MAX_BATCH = ContextVar("MV_MAX_BATCH", -1)
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward
 USE_ATOMICS = ContextVar("USE_ATOMICS", 0)

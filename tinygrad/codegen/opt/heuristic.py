@@ -13,9 +13,9 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], um:int, un:int, lm:int, ln:int
   tk, rngs = k.copy(), list(tc_rngs)
   try:
     for idx, size, atype in ((1, um, AxisType.UPCAST), (0, un, AxisType.UPCAST), (1, lm, AxisType.LOCAL), (0, ln, AxisType.LOCAL)):
-      # a size that doesn't divide the axis raises KernelOptError in apply_opt
+      # a size that doesn't divide the axis raises KernelOptError in apply_opt, an axis an earlier split used up (a small prefill M) is gone
       if size > 1: rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-  except KernelOptError: return None
+  except (KernelOptError, ValueError): return None
   return tk
 
 def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
