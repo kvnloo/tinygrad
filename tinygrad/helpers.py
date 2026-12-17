@@ -302,7 +302,8 @@ GGUF_Q8_SCHEDULE, GGUF_Q8_ALIGNED, W3A = ContextVar("GGUF_Q8_SCHEDULE", 0), Cont
 MV_REUSE, MV_MAX_BATCH = ContextVar("MV_REUSE", 8), ContextVar("MV_MAX_BATCH", -1)
 # >0: a one-token decode pads its KV prefix to a multiple of this many keys (masked), so the attention reductions can split into GROUPs
 # >0: a one-token decode also splits those keys into this many chunks and merges them with flash_decode (llm/model.py)
-DECODE_KV_ALIGN, DECODE_SPLITS = ContextVar("DECODE_KV_ALIGN", 16), ContextVar("DECODE_SPLITS", 64)
+# flash_decode sums R=8 partials per chunk only past DECODE_R_KEYS keys: below that their combine costs more than the PV occupancy gains
+DECODE_KV_ALIGN, DECODE_SPLITS, DECODE_R_KEYS = ContextVar("DECODE_KV_ALIGN", 16), ContextVar("DECODE_SPLITS", 64), ContextVar("DECODE_R_KEYS", 2048)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward

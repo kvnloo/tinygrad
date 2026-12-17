@@ -639,7 +639,8 @@ class TestFlashDecode(unittest.TestCase):
   def test_decode_matches_unsplit(self):
     # the split path under the JIT with a symbolic start_pos, including chunks entirely past start_pos and NaNs past the written keys
     for sw, causal in ((0, True), (6, True), (0, False)):
-      with self.subTest(sliding_window=sw, causal=causal): self._check(sw, causal)
+      for rk in (2048, 0):  # DECODE_R_KEYS=0 takes R=8 partial sums per chunk at every position, the default keeps R=1 below 2048 keys
+        with self.subTest(sliding_window=sw, causal=causal, r_keys=rk), Context(DECODE_R_KEYS=rk): self._check(sw, causal)
 
   def _check(self, sw:int, causal:bool):
     cfg = TransformerConfig(num_blocks=1, dim=32, hidden_dim=8, n_heads=8, n_kv_heads=2, norm_eps=1e-5, vocab_size=16, head_dim=4,
