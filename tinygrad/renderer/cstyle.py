@@ -426,6 +426,8 @@ _nms = list("xyzwabcdefghijkl") + [f'v{i}' for i in range(16, 32)]
 
 class CUDARenderer(CStyleLanguage):
   global_max = (2147483647, 65535, 65535)
+  # bf16 vectors render like half ones (nv_bfloat162 from cuda_bf16.h, wider ones as prefix structs), so bf16 loads/stores fold too
+  extra_vec_dtypes = (dtypes.bfloat16,)
   local_max = (1024, 1024, 64)
   shared_max = 49152
 
@@ -477,6 +479,8 @@ class CUDARenderer(CStyleLanguage):
     if any(dt == dtypes.bfloat16 for dt, _ in used_dtypes): prefix.append("#include <cuda_bf16.h>")
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
       or (count in (2,4,8,16) and dt in dtypes.fp8s)]
+    # nv_bfloat162 is a cuda_bf16.h type (like half2) but, unlike make_half2, it has no make_ function
+    if (dtypes.bfloat16, 2) in used_dtypes: prefix.append("__device__ nv_bfloat162 make_nv_bfloat162(nv_bfloat16 a, nv_bfloat16 b) { return {a,b}; }")
     if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, str) and "__ldm_" in u.src[0].arg.code for u in uops):
       prefix.append(r"""template <class T> __device__ __forceinline__ T __ldm_x4(const void* b, int off) {
   T r; int *pk = (int *)(&r);

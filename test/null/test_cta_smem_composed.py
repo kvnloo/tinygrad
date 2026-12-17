@@ -81,6 +81,13 @@ class TestCTASmemComposed(unittest.TestCase):
     render(swiglu(M=512, N=14336), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)
     self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), (64, 128))
 
+  def test_guard8_projection_tile_by_tail_wave(self):
+    # TC_CTA_GUARD=8 retiles a 128x128 projection to 128x64 only when its grid leaves the last 2-CTA/SM wave of 108 SMs < 85% full
+    for M, N, guard, tile in ((2048, 4096, 7, (128, 128)), (2048, 4096, 8, (128, 64)), (2048, 6144, 8, (128, 128)), (512, 4096, 8, (64, 128))):
+      render(Tensor.empty(M, 4096, dtype=dtypes.half)@Tensor.empty(4096, N, dtype=dtypes.half), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=guard)
+      self.assertTrue(cta_smem.LAST["engaged"])
+      self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), tile, (M, N, guard))
+
   def test_guard5_single_gemm_matches_guard2(self):
     a, b = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, 2048, dtype=dtypes.half)
     _, src2 = render(a@b, self.ren, TC_CTA_SMEM=3)
@@ -91,6 +98,12 @@ class TestCTASmemComposed(unittest.TestCase):
     # level 4+ paired reductions need a dense weight with both dims >= 1024
     stats, _ = render(swiglu(M=1024, K=512, N=512), self.ren, TC_CTA_SMEM=2, TC_CTA_GUARD=5)
     self.assertEqual(stats["declined"], 1)
+
+  def test_bf16_loads_vectorize(self):
+    # VEC_EXTRA folds CUDA bf16 loads/stores into nv_bfloat164 like half4 (O23I: the bf16 lm_head GEMV ran 3.7x slower with scalar loads)
+    for vec in (0, 1):
+      _, src = render(Tensor.empty(1, 4096, dtype=dtypes.bfloat16)@Tensor.empty(4096, 4096, dtype=dtypes.bfloat16), self.ren, VEC_EXTRA=vec)
+      self.assertEqual("(*((nv_bfloat164*)" in src, bool(vec), vec)
 
 def rms_norm(x:Tensor, g:Tensor) -> Tensor:
   return (x.float() * (x.float().square().mean(-1, keepdim=True) + 1e-5).rsqrt()).cast(x.dtype) * g
