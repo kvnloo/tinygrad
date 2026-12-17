@@ -265,23 +265,13 @@ def submit_order(lengths:dict[QueueKey, int], waits:dict[QueueKey, list[tuple[in
                  signals:dict[int, tuple[QueueKey, int]]) -> Iterator[tuple[QueueKey, int, int]]:
   # A driver can block the submitting thread behind a wait. Prefer a complete producer, shortest first.
   # For reciprocal waits, submit a prefix ending before the first unresolved wait, then reconsider the remaining queues.
-  start = dict.fromkeys(lengths, 0)
-  pending = dict(lengths)
+  start, pending = dict.fromkeys(lengths, 0), dict(lengths)
   while pending:
-    def limit(q:QueueKey) -> int:
-      for offset, tag in waits.get(q, []):
-        producer, pos = signals[tag]
-        if producer != q and start[producer] <= pos: return offset
-      return lengths[q]
-    ends = {q: limit(q) for q in pending}
-    ready = [q for q in pending if ends[q] == lengths[q]]
-    if ready: q = min(ready, key=lambda k: lengths[k] - start[k])
-    else:
-      q = max(pending, key=lambda k: ends[k] - start[k])
-      if ends[q] <= start[q]: raise RuntimeError("HCQ wait cycle has no runnable producer")
+    ends = {q: next((o for o, tag in waits.get(q, []) if (p:=signals[tag])[0] != q and start[p[0]] <= p[1]), lengths[q]) for q in pending}
+    if ready:=[q for q in pending if ends[q] == lengths[q]]: q = min(ready, key=lambda k: lengths[k] - start[k])
+    elif ends[q:=max(pending, key=lambda k: ends[k] - start[k])] <= start[q]: raise RuntimeError("HCQ wait cycle has no runnable producer")
     yield q, start[q], ends[q]
-    start[q] = ends[q]
-    if start[q] == lengths[q]: del pending[q]
+    if (start:=start | {q: ends[q]})[q] == lengths[q]: del pending[q]
 
 def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   subs, tag_of = [s.without_after for s in batch.src], {s: tag for tag, s in enumerate(batch.src)}
@@ -307,7 +297,7 @@ def merge_batch(batch:UOp, profile:bool, skip_wait:bool) -> UOp:
   waited:dict[QueueKey, list[tuple[int, int]]] = defaultdict(list)
   writes:dict[int, tuple[QueueKey, int]] = {}
   def waits(at:QueueKey, on:dict[QueueKey, int]) -> list[UOp]:
-    if on: waited[at].extend((len(lines[at]), tag) for tag in on.values())
+    waited[at] += [(len(lines[at]), tag) for tag in on.values()]
     return [poll(signal(*q), UOp.const(tag + 1, dtypes.u64)) for q, tag in on.items()]
 
   # another queue: wait for its latest dep

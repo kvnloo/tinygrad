@@ -152,11 +152,9 @@ def _fit_warp_linear(vals:np.ndarray, warp_sps:list[UOp], warp_szs:list[int]) ->
   recon = np.full(len(vals), base, dtype=np.int64)
   widx = np.arange(len(vals), dtype=np.int64)
   for sp, sz in zip(warp_sps, warp_szs):
-    if sz > 1:
-      c = int(vals[stride]) - base
-      if c:
-        u = u + (sp if c == 1 else sp * _sconst(c))
-        recon = recon + c * ((widx // stride) % sz)
+    if sz > 1 and (c:=int(vals[stride]) - base):
+      u = u + (sp if c == 1 else sp * _sconst(c))
+      recon = recon + c * ((widx // stride) % sz)
     stride *= sz
   return _simp(u) if np.array_equal(recon, vals) else None
 
@@ -389,9 +387,7 @@ def _apply(sink:UOp, ren) -> UOp:
 
   bufs = []
   for p, lds, b0, _, _, H, W, R, coef, vec, pad, swiz, stage, k_axis, step in raw_plans:
-    gbase = _sconst(b0)
-    for v, c in zip(gsp, coef):
-      if c: gbase = gbase + v * _sconst(c)
+    gbase = sum((v * _sconst(c) for v, c in zip(gsp, coef) if c), _sconst(b0))
     # global offset of K block kb: a split K axis walks nI blocks of its inner loop per outer step
     def gaddr(kb:UOp, goff:UOp, gbase=gbase, kc=coef[len(gsp):]) -> UOp:
       if len(kc) == 1: return gbase + kb * _sconst(kc[0]) + goff
@@ -492,15 +488,13 @@ def _emit_ldmatrix(ldm_matched:dict[UOp, dict], br_map:dict, lane_u:UOp|None, r_
                     np.array_equal(b1["r0"], bf0["r0"] + dr) and np.array_equal(b1["c0"], bf0["c0"] + dc)), None)
     if partner is not None:
       used_b.add(partner["frag"])
-      pair = ldm("__ldm_x4_trans", bf0, lo15, hi8, 8) if bf0["trans"] else ldm("__ldm_x4", bf0, lo7 + hi8, mid8, 8)
-      b_calls.append(pair)
+      b_calls.append(pair:=ldm("__ldm_x4_trans", bf0, lo15, hi8, 8) if bf0["trans"] else ldm("__ldm_x4", bf0, lo7 + hi8, mid8, 8))
       vt4 = vtype(bf0["frag"].dtype, 4)
       for half, f in (("__lo4", bf0), ("__hi4", partner)):
         repl[f["frag"]] = UOp.native(f"{half}<{vt4}>({{0}})", shape=(4,), dtype=f["frag"].dtype, fmt=True).call(pair, inline=True)
     else:
-      c_u = ldm("__ldm_x2_trans", bf0, lo15, _sconst(0), 4) if bf0["trans"] else ldm("__ldm_x2", bf0, lo7, mid8, 4)
+      b_calls.append(c_u:=ldm("__ldm_x2_trans", bf0, lo15, _sconst(0), 4) if bf0["trans"] else ldm("__ldm_x2", bf0, lo7, mid8, 4))
       repl[bf0["frag"]] = c_u
-      b_calls.append(c_u)
       n_x2 += 1
   return (len(a_calls) + len(b_calls) - n_x2, n_x2), a_calls, b_calls
 
@@ -545,17 +539,12 @@ def _apply_o16(sink:UOp, ren) -> UOp:
         unstaged.append(p.arg.slot)
         continue
       b0, H, W, R, coef, vec = plan
-      pad = PAD_BYTES // p.dtype.itemsize
-      stage = H * (W + pad)
+      stage = H * (W + (pad:=PAD_BYTES // p.dtype.itemsize))
       if (nbytes:=2 * stage * p.dtype.itemsize) > budget: raise _Skip(f"{p.arg.slot}: shared memory {nbytes} B over budget {budget} B")
       budget -= nbytes
-      gbase = _sconst(b0)
-      for v, c in zip(gsp, coef):
-        if c: gbase = gbase + v * _sconst(c)
+      gbase = sum((v * _sconst(c) for v, c in zip(gsp, coef) if c), _sconst(b0))
       def gaddr(kv:list[UOp], goff:UOp, gbase=gbase, kc=coef[len(gsp):]) -> UOp:
-        for x, c in zip(kv, kc):
-          if c: gbase = gbase + x * _sconst(c)
-        return gbase + goff
+        return sum((x * _sconst(c) for x, c in zip(kv, kc) if c), gbase) + goff
       offs = [(ld, n, _smem_elem_off(*_tile_coords(ld, b0, H, R, zero), H, W, pad, None)) for ld, n in lds]
       bufs.append((p, _smem_buffer(slot, p.dtype, 2 * stage), stage, _copies(tid, T, H, W, R, vec, pad, None), gaddr, offs))
       slot += 1
@@ -564,8 +553,7 @@ def _apply_o16(sink:UOp, ren) -> UOp:
     # the next K tile (clamped at the last step: that copy goes to the idle stage and is waited for after the loop)
     if len(ks) == 1: knext = [(r < _sconst(Ks[0] - 1)).where(r + one, r)]
     else:
-      o, i = ks
-      more = i < _sconst(Ks[1] - 1)
+      (o, i), more = ks, ks[1] < _sconst(Ks[1] - 1)
       knext = [more.where(o, (o < _sconst(Ks[0] - 1)).where(o + one, o)), more.where(i + one, _sconst(0))]
     step = r if len(ks) == 1 else ks[0] * _sconst(Ks[1]) + ks[1]
     # cp.async double buffer: the prologue copies tile 0 into stage 0. each step: wait(own copies of tile t), barrier (tile t visible
