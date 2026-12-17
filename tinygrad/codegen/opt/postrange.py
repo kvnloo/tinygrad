@@ -12,6 +12,11 @@ from tinygrad.renderer import Renderer
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
                  AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK)}
 
+def tc_ranges(a:UOp, b:UOp, d:int) -> list[UOp]:
+  # ranges only a uses, else those b only reads as range//c with c % d == 0, constant on a tile of d (a GQA head merged into the sequence)
+  if (ret:=[u for u in a.ranges if u not in b.ranges]): return ret
+  return [u for u in a.ranges if all(x.op is Ops.DIV and x.src[1].op is Ops.CONST and x.src[1].arg % d == 0 for x in b.toposort() if u in x.src)]
+
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):
     self.ast, self.ren = graph_rewrite(ast, pm_flatten_range, name="flatten ranges"), ren
@@ -171,8 +176,8 @@ class Scheduler:
         if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
         if tc.dtype_in == in0.dtype and tc.dtype_in == in1.dtype and tc.dtype_out == reduceop.dtype:
           # tensor cores have three ranges. X, Y, and REDUCE
-          in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
-          in1_ranges = sorted([u for u in in1.ranges if u not in in0.ranges], key=lambda x: x.arg, reverse=True)
+          in0_ranges = sorted(tc_ranges(in0, in1, tc.dims[1]), key=lambda x: x.arg, reverse=True)
+          in1_ranges = sorted(tc_ranges(in1, in0, tc.dims[0]), key=lambda x: x.arg, reverse=True)
           red_ranges = sorted(reduceop.src[1:], key=lambda x: x.arg, reverse=True)
           if DEBUG >= 3:
             print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges]}",

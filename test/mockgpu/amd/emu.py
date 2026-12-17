@@ -1153,7 +1153,7 @@ def _compile_mfma(inst: irc.VOP3P|irc.VOP3PX2, ctx: _Ctx) -> UOp:
   def cvt_elem(raw: UOp, sub_idx: int, fp8_fmt: str) -> UOp:
     if is_i8:  # extract i8, sign-extend to i32
       byte = (raw >> _c(sub_idx * 8)) & _c(0xFF, dtypes.uint32)
-      return (byte.cast(dtypes.int32) ^ _c(0x80, dtypes.int32)) - _c(0x80, dtypes.int32)
+      return ((byte.cast(dtypes.int32) ^ _c(0x80, dtypes.int32)) - _c(0x80, dtypes.int32)).bitcast(dtypes.uint32)
     if is_f32_src: return raw  # already uint32 (f32 bit pattern)
     if is_fp8:
       fn = (_FP8_FNUZ_FUNCS if ctx.fp8_fnuz else _FUNCS)[f"{fp8_fmt}_to_f32"]

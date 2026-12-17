@@ -42,7 +42,7 @@ def render_wmma_amd(ctx, wmma: UOp, cdna=False, rdna4=False) -> str:
   # https://github.com/llvm/llvm-project/blob/main/clang/test/CodeGenOpenCL/builtins-amdgcn-mfma.cl
   N,M,K = wmma.arg[0]
   if cdna:
-    if K == 32: dt_map.update({dtypes.half: ".f16", dtypes.bfloat16: ".bf16"})
+    if K == 32: dt_map.update({dtypes.half: ".f16", dtypes.bfloat16: ".bf16", dtypes.int8: ".i8"})
     scaled = K == 128
     args = [f"{ldt(w.dtype, w.max_numel())} {ctx[w]}" for w in wmma.src]
     # scaled mfma call require E8M0 scale args, byte = 0x7F = 127, scale = 2^(127 - 127) = 1.0
