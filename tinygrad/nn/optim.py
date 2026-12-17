@@ -1,6 +1,6 @@
 # sorted in order of increasing complexity
 import itertools
-from tinygrad.helpers import dedup, flatten, getenv, unwrap, FUSE_OPTIM, TRAINING
+from tinygrad.helpers import dedup, flatten, getenv, unwrap, FUSE_OPTIM, FUSE_ADAMW, TC_CTA_GUARD, TRAINING
 from tinygrad.tensor import Tensor
 from tinygrad.dtype import dtypes, least_upper_dtype, to_dtype
 
@@ -177,3 +177,10 @@ class LAMB(Optimizer):
         r = 1.0
       ret.append((self.lr * r * up).cast(t.dtype))
     return ret, [self.b1_t, self.b2_t] + self.m + self.v
+
+  def schedule_step(self) -> list[Tensor]:
+    if self.adam and not self.fused and (FUSE_ADAMW.value or TC_CTA_GUARD.value >= 12) and isinstance(self.device, str):
+      if not TRAINING: raise RuntimeError(f"TRAINING={TRAINING.value}, TRAINING must be enabled to use the optimizer.")
+      from extra.fa_uop.fused_adamw import fused_adamw_schedule_step
+      return fused_adamw_schedule_step(self)
+    return super().schedule_step()

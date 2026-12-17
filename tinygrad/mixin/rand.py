@@ -1,7 +1,7 @@
 import math
 from typing import Self, cast
 from tinygrad.dtype import DType, DTypeLike, dtypes, least_upper_dtype, to_dtype, bitcast
-from tinygrad.helpers import all_int, argfix, ceildiv, prod, TRAINING, canonicalize_device
+from tinygrad.helpers import all_int, argfix, ceildiv, prod, TRAINING, canonicalize_device, FLASH_ATTN, TC_CTA_GUARD
 from tinygrad.mixin.op import OpMixin
 
 
@@ -312,6 +312,9 @@ class RandMixin(OpMixin):
     print(q.scaled_dot_product_attention(k, v).numpy())
     ```
     """
+    if FLASH_ATTN.value or TC_CTA_GUARD.value >= 12:
+      from extra.fa_uop.flash_attention_v2 import maybe_flash_attention
+      if (fa:=maybe_flash_attention(self, key, value, attn_mask, dropout_p, is_causal, enable_gqa)) is not None: return cast(Self, fa)
     # GQA: https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html
     if enable_gqa:
       key = key.repeat_interleave(int(self.shape[-3] // key.shape[-3]), dim=-3)

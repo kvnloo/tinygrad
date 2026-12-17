@@ -135,10 +135,25 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   if resolve(prod(k.full_shape[i] for i in k.upcastable_dims()) <= (240 if k.ren.target.device == "QCOM" else 2048), False):
     for axis in k.axes_of(AxisType.WEAK, reduce=True)[:3]:
       try:
+        if TC_CTA_GUARD.value >= 12 and k.ren.has_local and k.ren.has_shared and isinstance(k.full_shape[axis], int) and k.full_shape[axis] >= 256:
+          if k.full_shape[axis] % 4 == 0: k.apply_opt(Opt(OptOps.SPLIT, axis, (4, AxisType.UPCAST)))
+          if (gsz:=next((x for x in (128, 64, 32, 16) if k.full_shape[axis] % x == 0), 0)):
+            k.apply_opt(Opt(OptOps.SPLIT, axis, (gsz, AxisType.LOCAL, False)))
+            break
         k.apply_opt(Opt(OptOps.SPLIT, axis, (16, AxisType.LOCAL, True)))
         break
       except KernelOptError: pass
 
+  if TC_CTA_GUARD.value >= 12 and not k.group_for_reduces and k.ren.has_local and k.ren.has_shared and len(uax:=k.upcastable_dims()) == 1:
+    if isinstance(k.full_shape[uax[0]], int) and 2048 < k.full_shape[uax[0]] <= 4096 and k.full_shape[uax[0]] % 64 == 0:
+      for axis in k.axes_of(AxisType.WEAK, reduce=True)[:1]:
+        if isinstance(k.full_shape[axis], int) and k.full_shape[axis] >= 512 and k.full_shape[axis] % 8 == 0:
+          try:
+            rrng = k.rngs[axis]
+            k.apply_opt(Opt(OptOps.SPLIT, uax[0], (4, AxisType.UPCAST)))
+            k.apply_opt(Opt(OptOps.SPLIT, uax[0], (16, AxisType.LOCAL)))
+            k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rrng), (8, AxisType.LOCAL, False)))
+          except KernelOptError: pass
   # no more opt if we are grouping
   if k.group_for_reduces: return k
 
