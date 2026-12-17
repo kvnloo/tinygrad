@@ -13,6 +13,10 @@ from tinygrad.renderer import Renderer
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
                  AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK)}
 
+# int8 a.cast(int32)*b.cast(int32) is the exact product an s8 tensor core computes, so the tensor core takes the int8 sources
+def _tc_srcs(mul:UOp) -> tuple[UOp, ...]:
+  return tuple(x.src[0] if x.op is Ops.CAST and x.dtype == dtypes.int32 and x.src[0].dtype == dtypes.int8 else x for x in mul.src)
+
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):
     self.ast, self.ren = graph_rewrite(ast, pm_flatten_range, name="flatten ranges"), ren
@@ -176,7 +180,7 @@ class Scheduler:
     if reduceop.arg[0] is Ops.ADD:
       mul = reduceop.src[0] if reduceop.src[0].op is not Ops.CAST else reduceop.src[0].src[0]
       if mul.op is not Ops.MUL: return None
-      in0, in1 = mul.src
+      in0, in1 = _tc_srcs(mul)
       for tc in self.ren.tensor_cores if tc_select == -1 else [self.ren.tensor_cores[tc_select]]:
         if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
         if tc.dtype_in == in0.dtype and tc.dtype_in == in1.dtype and tc.dtype_out == reduceop.dtype:
@@ -234,7 +238,7 @@ class Scheduler:
   def _tc_uop(self, reduceop:UOp, tc, ne:dict) -> UOp:
             gate, mul = (r0.src[0], r0.src[1]) if (r0:=reduceop.src[0]).op is Ops.WHERE else (None, r0)
             if mul.op is Ops.CAST: mul = mul.src[0]
-            ins = mul.src if gate is None else tuple(gate.where(x, UOp.const(0, x.dtype)) for x in mul.src)
+            ins = _tc_srcs(mul) if gate is None else tuple(gate.where(x, UOp.const(0, x.dtype)) for x in _tc_srcs(mul))
             srcs = [x.substitute({ne[a]: ne[b] for a,b in rl.items()}, walk=True) for x,rl in zip(ins, tc.relabel())]
 
             # get upcast axes for the tensor cores

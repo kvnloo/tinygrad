@@ -91,12 +91,13 @@ _ISSUE = f'asm volatile("cp.async.cg.shared.global [%0], [%1], {VEC_BYTES};\\n" 
 _COMMIT = 'asm volatile("cp.async.commit_group;\\n" ::: "memory");'
 _WAIT = 'asm volatile("cp.async.wait_group {n};\\n" ::: "memory");'
 
+LDM_TC = {(8, 16, 16): (dtypes.half, dtypes.bfloat16), (8, 16, 32): (dtypes.int8,)}  # WMMA shapes ldmatrix can feed
 LAST: dict = {}  # last decision, for tests and reports: {"engaged": bool, "reason": str, "tiles": [...], ...}
 
 def _swiz_params(H:int, W:int, vec:int, use_swizzle:bool) -> tuple[int, int, int, int]|None:
   # XOR swizzle over 16B chunks (vec elements): (s_bits, r_shift, mask, row_stride) or None (use +PAD_BYTES)
   wv = W // vec
-  if not (use_swizzle and H > 1 and vec == 8 and wv >= 2 and (wv & (wv - 1)) == 0): return None
+  if not (use_swizzle and H > 1 and vec in (8, 16) and wv >= 2 and (wv & (wv - 1)) == 0): return None
   s_bits = min(3, wv.bit_length() - 1)
   return (s_bits, 3 - s_bits, (1 << s_bits) - 1, W)
 
@@ -104,15 +105,15 @@ def _smem_chunk_off(row:UOp, cv:UOp, W:int, pad:int, vec:int, swiz:tuple[int, in
   if swiz is None: return _simp(row * _sconst(W + pad) + cv * _sconst(vec))
   _, r_shift, mask, stride = swiz
   rm = (row >> _sconst(r_shift)) if r_shift else row
-  return _simp(row * _sconst(stride) + ((cv ^ (rm & _sconst(mask))) << _sconst(3)))
+  return _simp(row * _sconst(stride) + ((cv ^ (rm & _sconst(mask))) << _sconst(vec.bit_length() - 1)))
 
-def _smem_elem_off(row:UOp, col:UOp, H:int, W:int, pad:int, swiz:tuple[int, int, int, int]|None) -> UOp:
+def _smem_elem_off(row:UOp, col:UOp, H:int, W:int, pad:int, swiz:tuple[int, int, int, int]|None, vec:int=8) -> UOp:
   if H <= 1: return _simp(col)
   if swiz is None: return _simp(row * _sconst(W + pad) + col)
   _, r_shift, mask, stride = swiz
   rm = (row >> _sconst(r_shift)) if r_shift else row
-  cv = col >> _sconst(3)
-  return _simp(row * _sconst(stride) + ((cv ^ (rm & _sconst(mask))) << _sconst(3)) + (col & _sconst(7)))
+  sh = vec.bit_length() - 1
+  return _simp(row * _sconst(stride) + (((col >> _sconst(sh)) ^ (rm & _sconst(mask))) << _sconst(sh)) + (col & _sconst(vec - 1)))
 
 def _can_hoist_ksub(W:int, vec:int, swiz:tuple[int, int, int, int]|None, k_axis:str|None, step:int) -> bool:
   if k_axis == "col":
@@ -127,7 +128,7 @@ def _staged_off(row:UOp, col:UOp, cur_off:UOp, H:int, tile:tuple, r_sub:UOp|None
   # per-fragment math when the swizzle allows it, else folded into the row or column. chunk: 16B chunk offset for ldmatrix
   W, pad, vec, swiz, k_axis, step = tile
   def off(rw:UOp, cl:UOp) -> UOp:
-    return _smem_chunk_off(rw, cl >> _sconst(3), W, pad, vec, swiz) if chunk else _smem_elem_off(rw, cl, H, W, pad, swiz)
+    return _smem_chunk_off(rw, cl >> _sconst(vec.bit_length() - 1), W, pad, vec, swiz) if chunk else _smem_elem_off(rw, cl, H, W, pad, swiz, vec)
   if r_sub is not None and H > 1 and _can_hoist_ksub(W, vec, swiz, k_axis, step):
     if k_axis == "row": return cur_off + r_sub * _sconst(step * (swiz[3] if swiz is not None else W + pad)) + off(row, col)
     o = off(row, col)
@@ -162,50 +163,49 @@ def _fit_warp_linear(vals:np.ndarray, warp_sps:list[UOp], warp_szs:list[int]) ->
 
 def _match_ldm_fragments(wmmas:list[UOp], plan_map:dict[UOp, tuple], lenv:dict[UOp, np.ndarray],
                          zero_env:dict[UOp, np.ndarray], lsp:list[UOp], lsz:list[int]) -> dict[UOp, dict]:
-  # Match unique Ops.STACK inputs of m16n8k16 WMMAs to verified ldmatrix.m8n8.x4/.x2 descriptors (with paired B -> x4).
+  # Match unique Ops.STACK inputs of m16n8k16 (f16/bf16) / m16n8k32 (s8) WMMAs to verified ldmatrix.m8n8.x4/.x2 descriptors (with paired B -> x4).
   # plan_map holds each operand's own (base, H, W, row pitch R): two operands of one kernel can have different pitches.
   if not lsz or lsz[0] != 32: return {}
   n_warps = prod(lsz[1:]) if len(lsz) > 1 else 1
   warp_sps, warp_szs = lsp[1:], lsz[1:]
   lane = np.arange(32, dtype=np.int64)
   grp, tid4 = lane >> 2, lane & 3
-  exp_a_m = np.stack([grp, grp, grp + 8, grp + 8, grp, grp, grp + 8, grp + 8])
-  exp_a_k = np.stack([2*tid4, 2*tid4+1, 2*tid4, 2*tid4+1, 2*tid4+8, 2*tid4+9, 2*tid4+8, 2*tid4+9])
-  exp_b_n = np.stack([grp, grp, grp, grp])
-  exp_b_k = np.stack([2*tid4, 2*tid4+1, 2*tid4+8, 2*tid4+9])
 
   env = {**lenv, **zero_env}
   memo: dict[UOp, np.ndarray] = {}
-  seen = dedup(s for w in wmmas if w.arg[0] == (8, 16, 16) and w.arg[1] in (dtypes.half, dtypes.bfloat16) for s in w.src[:2])
+  seen = dedup(s for w in wmmas if w.arg[1] in LDM_TC.get(w.arg[0], ()) for s in w.src[:2])
   matched: dict[UOp, dict] = {}
   for frag in seen:
-    if frag.op is not Ops.STACK or frag.dtype not in (dtypes.half, dtypes.bfloat16) or len(frag.src) not in (4, 8): continue
+    ep = 4 // frag.dtype.itemsize  # elements per 32-bit fragment register; a 16B row chunk holds 4*ep elements
+    if frag.op is not Ops.STACK or len(frag.src) not in (2*ep, 4*ep): continue
     elems = [_stack_elem_idx(e) for e in frag.src]
     if any(x is None for x in elems): continue
     p = elems[0][0]  # type: ignore[index]
     if p not in plan_map or any(x[0] is not p for x in elems): continue  # type: ignore[index]
     b0, H0, W0, R = plan_map[p]
-    if p.dtype != frag.dtype or p.dtype.itemsize != 2 or H0 <= 1 or W0 < 16: continue
-    E = len(frag.src)
+    E, vec = len(frag.src), 4 * ep
+    if p.dtype != frag.dtype or H0 <= 1 or W0 < 2 * vec: continue
     rows_l, cols_l = [], []
     for _, idx_u in elems:  # type: ignore[misc]
       arr = (np.broadcast_to(_eval(idx_u, env, memo), (n_warps * 32,)) - b0).reshape(n_warps, 32)
       rows_l.append(arr // R)
       cols_l.append(arr % R)
     rows_a, cols_a = np.stack(rows_l), np.stack(cols_l)
-    exp_mn, exp_k = (exp_a_m, exp_a_k) if E == 8 else (exp_b_n, exp_b_k)
-    mn_sz = 16 if E == 8 else 8
-    for trans in (False, True):
+    r, j = np.arange(E)[:, None] // ep, np.arange(E)[:, None] % ep
+    is_a = E == 4 * ep
+    exp_mn, exp_k = grp + 8 * (r & 1) * is_a, ep * tid4 + j + vec * (r >> int(is_a))
+    mn_sz = 16 if is_a else 8
+    for trans in (False, True)[:4 // ep]:  # ldmatrix .trans moves 16-bit elements: none for 8-bit types
       rd = rows_a - (exp_k[:, None, :] if trans else exp_mn[:, None, :])
       cd = cols_a - (exp_mn[:, None, :] if trans else exp_k[:, None, :])
       r0, c0 = rd[0, :, 0], cd[0, :, 0]
       if not (np.all(rd == r0[None, :, None]) and np.all(cd == c0[None, :, None])): continue
-      h_need, w_need = (16, mn_sz) if trans else (mn_sz, 16)
+      h_need, w_need = (16, mn_sz) if trans else (mn_sz, 2 * vec)
       if np.any(r0 < 0) or np.any(r0 + h_need > H0) or np.any(c0 < 0) or np.any(c0 + w_need > W0): continue
-      if np.any(c0 % 8 != 0): continue
+      if np.any(c0 % (8 if trans else vec) != 0): continue
       r0_u, c0_u = _fit_warp_linear(r0, warp_sps, warp_szs), _fit_warp_linear(c0, warp_sps, warp_szs)
       if r0_u is None or c0_u is None: continue
-      matched[frag] = dict(frag=frag, p=p, E=E, trans=trans, r0=r0, c0=c0, r0_u=r0_u, c0_u=c0_u, kind="a" if E == 8 else "b")
+      matched[frag] = dict(frag=frag, p=p, E=E, trans=trans, r0=r0, c0=c0, r0_u=r0_u, c0_u=c0_u, kind="a" if is_a else "b", vec=vec)
       break
   return matched
 
@@ -464,9 +464,10 @@ def _emit_ldmatrix(ldm_matched:dict[UOp, dict], br_map:dict, lane_u:UOp|None, r_
   b_calls: list[UOp] = []
   n_x2 = 0
   if not ldm_matched or lane_u is None: return (0, 0), a_calls, b_calls
-  def vtype(dt:DType, count:int) -> str: return f"{'half' if dt == dtypes.half else 'nv_bfloat16'}{count}"
+  def vtype(dt:DType, count:int) -> str: return f"{ {dtypes.half: 'half', dtypes.bfloat16: 'nv_bfloat16'}.get(dt, 'signed_char')}{count}"
   def ldm(fn:str, info:dict, row:UOp, col:UOp, count:int) -> UOp:
     br, cur_off, H, tile = br_map[info["p"]]
+    count, col = count * info["vec"] // 8, col if "trans" in fn else col * _sconst(info["vec"] // 8)  # 8-bit: 2x elems per 16B row
     args = (br, _staged_off(_simp(info["r0_u"] + row), _simp(info["c0_u"] + col), cur_off, H, tile, r_sub, chunk=True))
     return UOp.native(f"{fn}<{vtype(info['frag'].dtype, count)}>({{0}}, {{1}})", shape=(count,), dtype=info["frag"].dtype, fmt=True).call(*args)
   # lane address patterns: 16 rows x 2 column halves (x4 of a 16x16), or 8 rows x 2 row halves (x4 of two adjacent 8x16 / x2 .trans)
@@ -494,9 +495,9 @@ def _emit_ldmatrix(ldm_matched:dict[UOp, dict], br_map:dict, lane_u:UOp|None, r_
       used_b.add(partner["frag"])
       pair = ldm("__ldm_x4_trans", bf0, lo15, hi8, 8) if bf0["trans"] else ldm("__ldm_x4", bf0, lo7 + hi8, mid8, 8)
       b_calls.append(pair)
-      vt4 = vtype(bf0["frag"].dtype, 4)
+      E4, vt4 = bf0["E"], vtype(bf0["frag"].dtype, bf0["E"])
       for half, f in (("__lo4", bf0), ("__hi4", partner)):
-        repl[f["frag"]] = UOp.native(f"{half}<{vt4}>({{0}})", shape=(4,), dtype=f["frag"].dtype, fmt=True).call(pair, inline=True)
+        repl[f["frag"]] = UOp.native(f"{half}<{vt4}>({{0}})", shape=(E4,), dtype=f["frag"].dtype, fmt=True).call(pair, inline=True)
     else:
       c_u = ldm("__ldm_x2_trans", bf0, lo15, _sconst(0), 4) if bf0["trans"] else ldm("__ldm_x2", bf0, lo7, mid8, 4)
       repl[bf0["frag"]] = c_u

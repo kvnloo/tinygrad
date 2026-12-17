@@ -341,7 +341,7 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
   def weight(x:UOp) -> bool: return kdense(x) and prod(i.src[0].arg for i in x.ranges if i not in ks) >= 1024 and K >= 1024
   relaxed = multi or len(ks) > 1 or len(r.ranges) == 3
   leaves: list[UOp] = []
-  for x in m.src:
+  for x in [y.src[0] if y.op is Ops.CAST and y.src[0].dtype == dtypes.int8 else y for y in m.src]:  # an s8 tensor core widens int8
     if kdense(x):
       leaves.append(x)
       continue

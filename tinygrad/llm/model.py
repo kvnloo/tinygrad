@@ -88,6 +88,7 @@ class Linear(nn.Linear):
   scale:Tensor|None = None
   weight_scale_inv:Tensor|None = None
   weight_block_size:tuple[int, int] = (128, 128)
+  qw_scale:Tensor|None = None  # LLM_Q8_W8A8 per-row f32 weight scale (weight stored as int8)
   def __init__(self, in_features:int, out_features:int, bias=True, groups:int=1):
     super().__init__(in_features, out_features, bias)
     self.in_features, self.out_features, self.groups = in_features, out_features, groups
@@ -158,6 +159,17 @@ class Linear(nn.Linear):
       if self.ggml_type is None: self.set_quantized(self.weight)
       custom = self._custom_quant(x, target) if self.ggml_type in _QUANT_TYPES and self.packed is not None else self._custom_dense(x, target)
       if custom is not None: return custom
+    # LLM_Q8_W8A8=1 (opt in): int8 weights + per-row f32 scale (pre-quantized at load, no realize inside @function) with per-token int8 activation
+    if getenv("LLM_Q8_W8A8") and self.groups == 1 and self.bias is None:
+      if self.qw_scale is None and self.weight.dtype != dtypes.int8 and resolve(prod(x.shape[:-1]) >= 16):
+        self.qw_scale = ((w:=self.weight.float()).abs().max(1).maximum(1e-12) / 127).realize()
+        self.weight = (w / self.qw_scale[:, None]).round().cast(dtypes.int8).realize()
+      if self.qw_scale is not None:
+        qx = ((xf:=x.float()) / (sx:=xf.abs().max(-1, keepdim=True).maximum(1e-12) / 127)).round().cast(dtypes.int8).contiguous()
+        out_dt = dtypes.half if getenv("LLM_PREFILL_TC") and resolve(prod(x.shape[:-1]) >= 16) else x.dtype
+        return ((qx.cast(dtypes.int32) @ self.weight.cast(dtypes.int32).T).float() * sx * self.qw_scale).cast(out_dt)
+    if (getenv("LLM_PREFILL_TC") and self.groups == 1 and self.weight.dtype in (dtypes.half, dtypes.bfloat16)
+        and x.dtype == dtypes.float and resolve(prod(x.shape[:-1]) >= 16)): x = x.cast(self.weight.dtype).contiguous()
     if self.groups > 1:
       out = (x.unsqueeze(-2) @ self.weight.reshape(self.groups, -1, self.in_features).transpose(-1, -2)).squeeze(-2)
       return out if self.bias is None else out + self.bias.reshape(self.groups, -1)
@@ -244,7 +256,8 @@ def gated_activation(gate:Tensor, up:Tensor, config:TransformerConfig) -> Tensor
   if situ is not None: return (gate / situ[0]).tanh() * situ[0] * gate.sigmoid() * (up / situ[1]).tanh() * situ[1]
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
   # TODO: remove the need for this contiguous
-  return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+  if not (getenv("LLM_PREFILL_TC") and resolve(prod(gate.shape[:-1]) >= 16)): return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+  return ((g:=gate.float()) * (g * alpha).sigmoid() * (up.float() + up_bias)).cast(gate.dtype)
 
 def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=False) -> Tensor:
   # rotates freqs_cis.shape[-1] dims of x: the leading dims by default, the trailing dims if last=True
@@ -1602,6 +1615,10 @@ class Transformer:
     scales = {k.removesuffix('.scale'): state_dict.pop(k) for k in list(state_dict) if k.endswith('.scale')}
     nn.state.load_state_dict(model, state_dict, verbose=False, consume=True, realize=False)  # NOTE: rope_freqs.weight (32,) is unused
     for k, v in scales.items(): get_child(model, k).scale = v
+    if getenv("LLM_Q8_W8A8"):
+      for m in (m for b in model.blk for m in vars(b).values() if isinstance(m, Linear) and m.groups == 1 and m.bias is None):
+        m.qw_scale = (w:=m.weight.float()).abs().max(1).maximum(1e-12) / 127
+        m.weight = (w / m.qw_scale[:, None]).round().cast(dtypes.int8)
     # NOTE: without this contiguous, it unpacks the weights from the model every time. we shouldn't need this, but for now it's faster
     if realize:
       for s in (params:=nn.state.get_parameters(model)): s.replace(s.contiguous())
