@@ -1,7 +1,7 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.late.cta_smem import cta_smem_supported
-from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM, TC_CTA_GUARD
+from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM, TC_CTA_GUARD, round_up
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
@@ -55,7 +55,12 @@ def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
     if paired and 4 * um * un > 64: continue
     if (tk:=_try_cta_tile(k, tc_rngs, um, un, lm, ln)) is None: continue
     best = tk
-    if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= min_g, False): break
+    if not resolve((grid:=prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL))) >= min_g, False): continue
+    # TC_CTA_GUARD >= 8: a single GEMM whose 128x128 grid leaves its last 2-CTA/SM wave under 85% full takes 128x64 tiles instead (O23I:
+    # the Llama-3-8B o and down projections at S=2048 fill 512/648 and run ~4-5% faster; qkv fills 768/864 and keeps 128x128)
+    if TC_CTA_GUARD.value >= 8 and not paired and (um, un) == (4, 8) and isinstance(grid, int) and grid < 0.85 * round_up(grid, 2 * n_sm):
+      best = _try_cta_tile(k, tc_rngs, 4, 4, 2, 2) or tk
+    break
   return best
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:

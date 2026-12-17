@@ -4,7 +4,7 @@ from dataclasses import replace
 from tinygrad.dtype import dtypes, AddrSpace, Invalid, DType
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat, GroupOp, graph_rewrite
 from tinygrad.uop.symbolic import uop_given_valid, parse_valid, invalid_gate, sym
-from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape
+from tinygrad.helpers import getenv, IMAGE, OSX, ceildiv, is_image_shape, VEC_EXTRA
 from tinygrad.renderer import Renderer
 
 # ***** image load valid simplification *****
@@ -141,7 +141,8 @@ def memory_coalescing(sink:UOp, ctx:Renderer) -> UOp:
     if ctx.target.device == "DSP":
       lengths = [128,64,32,16,8,4]
       must_divide = False
-    elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and ctx.supports_float4:
+    elif buf.dtype in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s, *(ctx.extra_vec_dtypes if VEC_EXTRA else ())) \
+        and ctx.supports_float4:
       # TODO: a better way to get this than ctx
       lengths = [8,4,2] if buf.dtype == dtypes.half and getenv("ALLOW_HALF8") else [4,2]
     lengths.append(1)  # worst case, it's not folded

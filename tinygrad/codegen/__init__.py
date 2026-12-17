@@ -3,7 +3,7 @@ from collections import deque
 import itertools, functools, time, inspect
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES
+from tinygrad.helpers import VEC_EXTRA, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
@@ -283,7 +283,8 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
   K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
   projection realized before the GEMM (prepare materialize_gemm_prologue) so its fragments load with ldmatrix, 7 as 6 with the
-  fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles). Level >= 4 kernels the cta_smem
+  fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles), 8 as 7 with a single GEMM retiled to 128x64 when its
+  128x128 grid leaves a mostly empty tail wave (same function). Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True
@@ -619,7 +620,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV, TRANSCENDENTAL, ALLOW_TF32,
                      DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM,
-                     TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES)
+                     TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES, VEC_EXTRA)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
