@@ -677,6 +677,26 @@ class TestFlashDecode(unittest.TestCase):
       self.assertTrue(np.isfinite(outs[0]).all())
       np.testing.assert_allclose(outs[0], outs[1], atol=2e-3, rtol=2e-3)
 
+  def test_rollout_across_r_keys_matches_unsplit(self):
+    # Transformer serves decode with one rollout JIT per side of DECODE_R_KEYS (R=1 below, R=8 past it). Greedy decode that crosses the
+    # boundary after a prefill, with both JITs captured and replayed, picks the same tokens as the unsplit attention on the same weights
+    cfg = TransformerConfig(num_blocks=2, dim=32, hidden_dim=32, n_heads=8, n_kv_heads=2, norm_eps=1e-5, vocab_size=64, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=1024)
+    Tensor.manual_seed(0)
+    models = (Transformer(cfg), Transformer(cfg))
+    for t in nn.state.get_state_dict(models[0]).values(): t.assign(Tensor.randn(*t.shape, dtype=t.dtype)).realize()
+    nn.state.load_state_dict(models[1], nn.state.get_state_dict(models[0]))
+    prompt, temp = np.random.default_rng(0).integers(0, 64, (1, 500)).tolist(), Tensor([0.0])
+    toks: list[list[int]] = []
+    for model, splits in zip(models, (64, 0)):
+      with Context(DECODE_KV_ALIGN=16, DECODE_SPLITS=splits, DECODE_R_KEYS=512):
+        tok, out = model(Tensor(prompt, dtype=dtypes.int32), (0,), temp).item(), []
+        for p in range(500, 532):
+          out.append(tok := model(Tensor([[tok]], dtype=dtypes.int32), (p,), temp).item())
+      toks.append(out)
+    self.assertTrue(all(j.cnt >= 2 for j in models[0].rollout_jit))  # both R sides captured and replayed
+    self.assertEqual(toks[0], toks[1])
+
 class TestDecodePastContext(unittest.TestCase):
   def test_position_past_max_context_raises(self):
     cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
