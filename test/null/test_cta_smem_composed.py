@@ -71,6 +71,16 @@ class TestCTASmemComposed(unittest.TestCase):
     self.assertTrue(cta_smem.LAST["engaged"])
     self.assertFalse(cta_smem.LAST["threads"] == 128 and all(t["H"] == 128 for t in cta_smem.LAST["tiles"]))
 
+  def test_guard7_gate_and_up_tile_by_grid(self):
+    # TC_CTA_GUARD=7: a fused gate*up takes 64x64 CTA tiles below 16 CTAs per SM (sm_80: 108 SMs) and 128x64 at or above it
+    for M, bm, bn in ((512, 64, 64), (2048, 128, 64)):
+      render(swiglu(M=M, N=14336), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=7)
+      self.assertTrue(cta_smem.LAST["engaged"])
+      self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), (bm, bn))
+    # TC_CTA_GUARD=6 keeps the 64x128 tile
+    render(swiglu(M=512, N=14336), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)
+    self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), (64, 128))
+
   def test_guard5_single_gemm_matches_guard2(self):
     a, b = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, 2048, dtype=dtypes.half)
     _, src2 = render(a@b, self.ren, TC_CTA_SMEM=3)

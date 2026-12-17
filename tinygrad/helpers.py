@@ -252,7 +252,8 @@ USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_
 # TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA (1|2: cp.async double buffer, 3: O17 pipeline), CUDA sm_80+
 TC_CTA_SMEM = ContextVar("TC_CTA_SMEM", 0)
 TC_CTA_GUARD = ContextVar("TC_CTA_GUARD", 2)  # kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
-# TC_CTA_GUARD >= 6 also realizes a fused norm operand of a tensor core projection first (codegen/prepare materialize_gemm_prologue)
+# TC_CTA_GUARD >= 6 also realizes a fused norm operand of a tensor core projection first (codegen/prepare materialize_gemm_prologue),
+# >= 7 also picks 128x64/64x64 CTA tiles for a fused gate*up by grid size (codegen/opt/heuristic _cta_smem_tiles)
 TC_CTA_LDM = ContextVar("TC_CTA_LDM", 1)  # O17 (TC_CTA_SMEM>=3): 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads
 TC_CTA_SWIZZLE = ContextVar("TC_CTA_SWIZZLE", 1)  # O17 (TC_CTA_SMEM>=3): 1 = XOR bank-conflict-free smem swizzle, 0 = +16B pad
 TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_GRID_SWIZZLE", 8)  # O17 (TC_CTA_SMEM>=3): 2D Group-M L2 CTA swizzle width (0 = off)
