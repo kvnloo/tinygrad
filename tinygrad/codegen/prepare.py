@@ -127,10 +127,6 @@ def split_reduceop(reduce:UOp, x:UOp):
   # reduce original axes, then split
   return splitted._rop(reduce.arg[0], tuple(range(reduce.arg[1]))).contiguous()._rop(reduce.arg[0], (len(reduce.shape),))
 
-def _mop_base(u:UOp) -> UOp:
-  while u.op in GroupOp.Movement: u = u.src[0]
-  return u
-
 def _row_normed(b:UOp) -> bool:
   # b is computed elementwise from a reduce whose result is broadcast over b (a fused RMSNorm / LayerNorm row scale). Full size
   # reduces may feed b too (the residual h + o @ wo.T under the second norm); an unnormed product of projections (SwiGLU) is not normed
@@ -143,15 +139,14 @@ def _weight(b:UOp) -> bool: return b.has_buffer_identity() and all_int(b.shape) 
 
 def _swap_operand(u:UOp, a:UOp, new:UOp, through=frozenset({Ops.CAST, Ops.MUL})) -> UOp:
   # rebuild the movement/cast/product chain from u down to operand a with a replaced by new (substitute would also rewrite new's a)
-  if u is a: return new
-  if u.op not in GroupOp.Movement and u.op not in through: return u
+  if u is a or (u.op not in GroupOp.Movement and u.op not in through): return new if u is a else u
   return u.replace(src=tuple(_swap_operand(s, a, new, through) for s in u.src))
 
 def _gemm_operands(reduce:UOp, x:UOp) -> tuple[UOp, UOp]|None:
   # the two operands (movement ops stripped) of a half/bfloat16 GEMM: an ADD reduce over K >= 256 of their product
   if reduce.arg[0] is not Ops.ADD or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]]) < 256: return None
   while x.op in GroupOp.Movement or x.op is Ops.CAST: x = x.src[0]
-  return (_mop_base(x.src[0]), _mop_base(x.src[1])) if x.op is Ops.MUL and x.dtype in (dtypes.half, dtypes.bfloat16) else None
+  return (x.src[0].base, x.src[1].base) if x.op is Ops.MUL and x.dtype in (dtypes.half, dtypes.bfloat16) else None
 
 def materialize_gemm_prologue(reduce:UOp, x:UOp) -> UOp|None:
   # TC_CTA_GUARD >= 6 (O23D): a projection whose activation operand is a fused row norm of its input runs that norm inside the GEMM
@@ -172,7 +167,7 @@ def materialize_gemm_prologue(reduce:UOp, x:UOp) -> UOp|None:
   # Only unbroadcast operands: one computed over the expanded [K, M, N] product would be an M*N*K buffer, so a cast of a broadcast
   # (a float activation saved for the weight gradient) is realized below its movement ops instead
   for a in (o for o in ops or () if TC_CTA_GUARD.value >= 9 and (o.op in GroupOp.ALU or o.op is Ops.CAST)):
-    if 65536 <= prod((b:=_mop_base(a.src[0] if a.op is Ops.CAST else a)).shape) < prod(x.shape):
+    if 65536 <= prod((b:=(a.src[0] if a.op is Ops.CAST else a).base).shape) < prod(x.shape):
       new = _swap_operand(a.src[0], b, b.cast(a.dtype).contiguous()) if a.op is Ops.CAST else a.contiguous()
       return reduce.replace(src=(_swap_operand(x, a, new),))
   # TC_CTA_GUARD >= 9 (O35C): a reduction over the rows of a GEMM output that keeps its last axis (a norm or bias weight gradient,
@@ -326,4 +321,11 @@ def prepare_rangeify(sink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_views+pm_inline_calls+pm_disk_copy, name="inline calls")
   if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
   tsink = graph_rewrite(tsink, pm_views+earliest_rewrites, bottom_up=True, name="earliest rewrites")
-  return tsink
+  # TC_CTA_GUARD >= 10 (O35D): a GEMM realized for one consumer (materialize_gemm_prologue) is read from that buffer by all of them, not
+  # fused into (and recomputed by) the others again: guard 9 ran the forward w2, LM-head dX and FFN dX GEMMs twice (570M vs 428M HMMA).
+  # Rebuilt bottom up: substitute would also rewrite the GEMM under its own STAGE, and a consumer may reach it through a rebuilt operand
+  staged, new = {u.src[0]:u.arg for u in tsink.toposort() if u.op is Ops.STAGE and len(u.src) == 1 and u.src[0].op is Ops.REDUCE}, dict[UOp, UOp]()
+  for u in tsink.toposort() if staged and TC_CTA_GUARD.value >= 10 else ():
+    n = new[u.src[0]] if u.op is Ops.STAGE and u.src[0] in staged else u.replace(src=tuple(new[s] for s in u.src))
+    new[u] = n.stage(arg=staged[u]) if u in staged else n
+  return new.get(tsink, tsink)

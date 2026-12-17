@@ -10,8 +10,7 @@ def _try_cta_tile(k:Scheduler, tc_rngs:list[UOp], um:int, un:int, lm:int, ln:int
   # after TC (N=8, M=16, K=16): BM = 16*um*lm, BN = 8*un*ln, threads = 32*lm*ln
   tk, rngs = k.copy(), list(tc_rngs)
   try:
-    up, lo = AxisType.UPCAST, AxisType.LOCAL
-    for idx, size, atype in ((1, um, up), (0, un, up), (1, lm, lo), (0, ln, lo)):
+    for idx, size, atype in ((1, um, AxisType.UPCAST), (0, un, AxisType.UPCAST), (1, lm, AxisType.LOCAL), (0, ln, AxisType.LOCAL)):
       if size == 1: continue
       if rngs[idx].src[0].divides(size) is None: raise KernelOptError(f"{size} does not divide axis")
       rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
@@ -229,9 +228,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       local_axis_ranking = [(any(k.rngs[axis] not in b.src[1].get_idx().backward_slice for b in k.bufs), axis) \
                               for axis in k.axes_of(AxisType.GLOBAL, AxisType.WEAK, reduce=False) if k.rngs[axis].src[0].op is Ops.CONST]
       to_local: list[tuple[UOp, int]] = []
+      # TC_CTA_GUARD >= 11 (O35D): a reduce-free kernel with one local axis (a flat elementwise kernel: the optimizer step, casts) takes
+      # 128 threads, not 32: 32-thread blocks cap an A100 SM at 32 blocks = 1024 of its 2048 threads (bf16 AdamW passes at ~800 GB/s)
+      wide = [128, 64] * (TC_CTA_GUARD.value >= 11 and len(local_axis_ranking) == 1 and not k.reduceops)
       for _, axis in sorted(local_axis_ranking, key=lambda x: (-x[0], -x[1])):
         local_size = prod(sz for _, sz in to_local)
-        local_sz: int|None = next((x for x in ([32] * (axis == 0) + [16,8,4,3,2]) if k.full_shape[axis] % x == 0 and local_size * x <= 128), None)
+        local_sz: int|None = next((x for x in wide+[32]*(axis == 0)+[16,8,4,3,2] if k.full_shape[axis] % x == 0 and local_size * x <= 128), None)
         if local_sz is not None: to_local.append((k.rngs[axis], local_sz))
       for rng, local_sz in sorted(to_local[:3], key=lambda x: k.rngs.index(x[0])):
         k.apply_opt(Opt(OptOps.SPLIT, k.rngs.index(rng), (local_sz, AxisType.LOCAL)))
