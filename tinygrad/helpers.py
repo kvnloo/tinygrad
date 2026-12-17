@@ -302,6 +302,7 @@ ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
 GGUF_Q8_SCHEDULE = ContextVar("GGUF_Q8_SCHEDULE", 0)
 GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_ALIGNED", 0)
 W3A = ContextVar("W3A", 0)
+DECODE_SKV = ContextVar("DECODE_SKV", 0)  # >0: T==1 decode attention reduces the KV cache in parallel chunks of this many keys
 MV_REUSE = ContextVar("MV_REUSE", 8)
 MV_MAX_BATCH = ContextVar("MV_MAX_BATCH", -1)
 SCACHE = ContextVar("SCACHE", 2)

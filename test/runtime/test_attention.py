@@ -5,7 +5,7 @@ from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  sink_attention, splitkv_decode,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -592,6 +592,37 @@ class TestDSpark(unittest.TestCase):
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
     np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+
+class TestSplitKVDecode(unittest.TestCase):
+  B, HKV, G, D, N, CH = 1, 2, 3, 8, 64, 16
+  def _ref(self, q:Tensor, kv:Tensor, p:int) -> np.ndarray:
+    return q.scaled_dot_product_attention(kv[0, :, :, :p+1], kv[1, :, :, :p+1], enable_gqa=True).float().numpy()
+
+  def _inputs(self):
+    Tensor.manual_seed(0)
+    return (Tensor.randn(self.B, self.HKV*self.G, 1, self.D, dtype=dtypes.half).realize(),
+            Tensor.randn(2, self.B, self.HKV, self.N, self.D, dtype=dtypes.half).realize())
+
+  def test_matches_sdpa_at_chunk_edges(self):
+    q, kv = self._inputs()
+    sp = UOp.variable("sp", 0, self.N-1)
+    for p in (0, 1, self.CH-1, self.CH, 37, self.N-1):
+      np.testing.assert_allclose(splitkv_decode(q, kv, sp.bind(p), self.CH).float().numpy(), self._ref(q, kv, p), atol=2e-3, rtol=2e-3)
+
+  def test_jit_replay_symbolic_position(self):
+    q, kv = self._inputs()
+    sp = UOp.variable("sp", 0, self.N-1)
+    jit = TinyJit(lambda q, kv, p: splitkv_decode(q, kv, p, self.CH).realize())
+    for p in (5, 20, 40, self.N-1, 17, 0):
+      np.testing.assert_allclose(jit(q, kv, sp.bind(p)).float().numpy(), self._ref(q, kv, p), atol=2e-3, rtol=2e-3)
+
+  def test_ignores_uninitialized_future_keys(self):
+    q, kv = self._inputs()
+    poisoned = kv.numpy().copy()
+    poisoned[:, :, :, 21:] = np.nan
+    out = splitkv_decode(q, Tensor(poisoned), UOp.variable("sp", 0, self.N-1).bind(20), self.CH).float().numpy()
+    self.assertTrue(np.isfinite(out).all())
+    np.testing.assert_allclose(out, self._ref(q, kv, 20), atol=2e-3, rtol=2e-3)
 
 if __name__ == '__main__':
   unittest.main()
