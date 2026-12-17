@@ -3,8 +3,7 @@ import math
 from collections import defaultdict, Counter
 from tinygrad.renderer import tc, Renderer
 from tinygrad.uop.ops import GroupOp, Ops, UOp, PatternMatcher, UPat, NativeInfo, range_str, axis_letters, promo_dtype
-from tinygrad.helpers import W3A
-from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, is_image_shape
+from tinygrad.helpers import strip_parens, getenv, prod, dedup, Target, IMAGE, FLOAT16, W3A, is_image_shape
 from tinygrad.dtype import dtypes, DType, AddrSpace, truncate, to_storage_scalar
 
 base_rewrite = PatternMatcher([
@@ -442,6 +441,8 @@ def _ldm_half(name:str, first:int) -> str:
 
 class CUDARenderer(CStyleLanguage):
   global_max = (2147483647, 65535, 65535)
+  # bf16 vectors render like half ones (nv_bfloat162 from cuda_bf16.h, wider ones as prefix structs), so bf16 loads/stores fold too
+  extra_vec_dtypes = (dtypes.bfloat16,)
   local_max = (1024, 1024, 64)
   shared_max = 49152
 
@@ -502,6 +503,8 @@ class CUDARenderer(CStyleLanguage):
     if any(dt == dtypes.bfloat16 for dt, _ in used_dtypes): prefix.append("#include <cuda_bf16.h>")
     prefix += [self.render_vector_prefix(dt, count) for dt, count in used_dtypes if (count in (4,8) and dt in {dtypes.half, dtypes.bfloat16})
       or (count in (2,4,8,16) and dt in (*dtypes.fp8s, dtypes.int8, dtypes.uint8))]
+    # nv_bfloat162 is a cuda_bf16.h type (like half2) but, unlike make_half2, it has no make_ function
+    if (dtypes.bfloat16, 2) in used_dtypes: prefix.append("__device__ nv_bfloat162 make_nv_bfloat162(nv_bfloat16 a, nv_bfloat16 b) { return {a,b}; }")
     if any(u.op is Ops.CALL and u.src[0].op is Ops.NATIVE and isinstance(u.src[0].arg.code, str) and "__ldm_" in u.src[0].arg.code for u in uops):
       prefix.append("".join(_ldm_wrapper(n, trans) for n in (4, 2) for trans in (False, True)) + _ldm_half("__lo4", 0) + "\n" +
                     _ldm_half("__hi4", 2))

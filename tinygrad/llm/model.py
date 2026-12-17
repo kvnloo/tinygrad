@@ -8,7 +8,7 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUA
 from tinygrad.llm.hf import hf_load
 from tinygrad.renderer.cstyle import CUDARenderer, HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
-from tinygrad.helpers import SLOP, LLM_PREFILL_TC, unwrap, round_up, ceildiv, get_child, prod
+from tinygrad.helpers import SLOP, LLM_PREFILL_TC, DECODE_KV_ALIGN, DECODE_SPLITS, DECODE_R_KEYS, unwrap, round_up, ceildiv, get_child, prod
 
 StartPos = tuple[int|UOp, ...]
 Sublayer = Callable[[Tensor], tuple[Tensor, Tensor|None]]
@@ -289,14 +289,34 @@ def _update_cache(cache:Tensor, value:Tensor, start_pos:StartPos, dim:int, ring:
   stores = ([store(cache, value, start_pos[0])] if len(start_pos) == 1 else [store(cache[b:b+1], value[b:b+1], p) for b, p in enumerate(start_pos)])
   return Tensor(cache.uop.after(*stores))
 
-def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int) -> Tensor:
-  end = ssimplify(smax(start_pos) + n_tokens)
-  cache = cache.shrink(tuple((0, end) if i == dim else None for i in range(cache.ndim)))
-  if len(start_pos) > 1:
-    keys = Tensor.arange(end).reshape(tuple(end if i == dim else 1 for i in range(cache.ndim)))
+def _cache_prefix(cache:Tensor, start_pos:StartPos, n_tokens:int|UOp, dim:int, align:int=0, split:tuple[int, ...]=()) -> Tensor:
+  # split reshapes the cache axis to (rows, *split) while its length is still constant, then keeps a prefix of whole rows (align must be a
+  # multiple of prod(split)): no index into the prefix divides by its symbolic length
+  end = ssimplify(smax(start_pos) + n_tokens) if not align else (smax(start_pos) + n_tokens + align - 1) // align * (align // prod(split))
+  cache = cache.reshape(*cache.shape[:dim], -1, *split, *cache.shape[dim+1:]).shrink_to(*cache.shape[:dim], end, *split, *cache.shape[dim+1:])
+  if len(start_pos) > 1 or align:
     ends = (Tensor.stack(*(Tensor(p) for p in start_pos)) + Tensor(n_tokens)).reshape(len(start_pos), *((1,) * (cache.ndim-1)))
-    cache = (keys < ends).where(cache, 0)  # future entries can be uninitialized, including NaNs
+    # future entries can be uninitialized, including NaNs
+    cache = (Tensor.arange(end * prod(split)).reshape(end, *split, *(1,) * (cache.ndim - dim - len(split) - 1)) < ends).where(cache, 0)
   return cache
+
+def flash_decode(q:Tensor, k:Tensor, v:Tensor, mask:Tensor) -> Tensor:
+  # one-token GQA decode attention, split along the keys so every (kv head, chunk) pair is its own reduction, shared by that kv head's
+  # query group. Each chunk keeps its max, its sum of exponentials and its weighted values in float32, then an exact log-sum-exp
+  # combine merges the chunks. k and v are (B,Hkv,L,R,S,D): key l*R*S+r*S+c is in chunk c, so the symbolic L is the outermost axis of
+  # every intermediate and no index divides by it, and each chunk's weighted values are R partial sums over L, R*S reductions per kv
+  # head to fill the GPU. mask is the additive (B or 1,1,1,L*R*S) mask
+  (B, H, _, D), Hkv, mask = q.shape, k.shape[1], mask.reshape(*mask.shape[:3], *k.shape[2:5])
+  k, v = (z.permute(2, 0, 1, 3, 4, 5).unsqueeze(3).float() for z in (k, v))
+  s = (q.reshape(1, B, Hkv, H // Hkv, 1, 1, D).float().contiguous() * k).sum(-1) / math.sqrt(D) + mask.float().permute(3, 0, 1, 2, 4, 5)
+  # m is each partial's max over L, kept finite: a partial entirely past start_pos is all -inf, and its exps must be 0, not nan. w
+  # rescales each partial from its own max to the global max. With no max over R, the max and the sums over L have no broadcast axis
+  # and reduce in parallel like the R=1 kernels. The R*S weighted partials per (head, d) combine in two float32 sums: a wide one over R
+  # and S/16 of the chunks keeps 16 partials per (head, d), so its grid fills the GPU, then a narrow one over those 16 divides by den
+  # den sums exp(s - global max) over L, R and S in one reduce, with no separate per-partial sum to rescale
+  p, w = (s - (m := s.max(0).contiguous().maximum(-1e30))).exp(), (m - (mx := m.max((-2, -1), keepdim=True))).exp()
+  num, den = w.unsqueeze(-1) * (p.unsqueeze(-1) * v).sum(0).contiguous(), (s - mx).exp().sum((0, -2, -1))
+  return (num.unflatten(4, (-1, math.gcd(16, num.shape[4]))).sum((-4, -3)).contiguous().sum(-2) / den.unsqueeze(-1)).reshape(B, H, 1, D).cast(q.dtype)
 
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
   if sink is not None:
@@ -829,11 +849,20 @@ class TransformerBlock(FFNBlock):
       if attn is not None:
         attn = (attn if not isinstance(T_real, UOp) else attn[:, :, :T_real]).transpose(1, 2).reshape(B, T, -1)
         return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
-    assigned_kv = (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3)).transpose(0, 1)
-    k, v = assigned_kv[0], assigned_kv[1]
+    # a one-token decode reduces over start_pos+1 keys, which no GROUP opt divides: pad the keys to a multiple of DECODE_KV_ALIGN, masked
+    # without attention sinks, and if the cache length allows, flash_decode also splits them into DECODE_SPLITS chunks of that multiple
+    sp = 0 if hasattr(self, 'attn_sinks') or self.cache_kv.shape[3] % (DECODE_KV_ALIGN.value * DECODE_SPLITS.value or 1) else DECODE_SPLITS.value
+    pad = al if (al := DECODE_KV_ALIGN.value * (sp or 1)) and idx_mask is None and resolve(T == 1, False) and self.cache_kv.shape[3] % al == 0 else 0
+    # flash_decode takes the keys as (L, R, DECODE_SPLITS) rows of the cache, R partial sums per chunk with R | DECODE_KV_ALIGN, and R=1
+    # up to DECODE_R_KEYS keys. R is fixed when a JIT captures, so Transformer keeps one rollout JIT per side of DECODE_R_KEYS
+    split = (math.gcd(8, DECODE_KV_ALIGN.value) if max(p if isinstance(p, int) else p.unbind()[1] for p in start_pos) >= DECODE_R_KEYS.value
+             else 1, sp) if pad and sp and not ring else ()
+    k, v = (kv := (assigned_kv if ring else _cache_prefix(assigned_kv, start_pos, T, 3, pad, split)).transpose(0, 1))[0], kv[1]
     mask = (idx_mask.repeat_interleave(self.config.n_heads // int(idx_mask.shape[1]), dim=1) if idx_mask is not None else
-            _causal_mask(x, start_pos, sw, causal, k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else None))
-    attn = sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
+            _causal_mask(x, start_pos, sw, causal,
+                         k_pos=_ring_k_pos(start_pos[0], T, ring) if ring else Tensor.arange(k.shape[2] * prod(split)) if pad else None))
+    attn = flash_decode(q, k, v, unwrap(mask)) if split else \
+      sink_attention(q, k, v, mask, self.attn_sinks["weight"].reshape(1, -1, 1, 1) if hasattr(self, 'attn_sinks') else None)  # (B,H,T,Hd)
     attn = attn.transpose(1, 2).reshape(B, T, -1)                                    # back to (B,T,D)
     return self.attn_output(attn if not self.config.attn_output_gate else (attn * gate.sigmoid()))
 
@@ -1388,9 +1417,8 @@ class Transformer:
     self.has_recurrent_block = any(isinstance(b, GatedDeltaNetBlock) for b in self.blk)
     self._cached_tokens: list[int] = []
     self._position_count: int|None = None
-    # we specialize the JIT for prefill and rollout
-    self.prefill_jit = TinyJit(self.forward)
-    self.rollout_jit = TinyJit(self.forward)
+    # we specialize the JIT for prefill and rollout, and the rollout for contexts up to and past DECODE_R_KEYS, where flash_decode's R differs
+    self.prefill_jit, self.rollout_jit = TinyJit(self.forward), (TinyJit(self.forward), TinyJit(self.forward))
     if config.dflash is not None:
       assert not self.has_recurrent_block
       self.dflash, self.spec_jit = DFlash(config), TinyJit(self._spec_step)
@@ -1431,7 +1459,10 @@ class Transformer:
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
-    return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
+    # a caller-made start_pos variable can be declared past the context; a symbolic cache slice does not bounds-check, so check the bound value
+    end = max((p.unbind()[1] for p in positions if p.is_bound_var), default=0) + (T if isinstance(T := tokens.shape[1], int) else 1)
+    if end > self.max_context: raise ValueError(f"positions end at {end}, past max_context={self.max_context}: the KV cache write would overrun")
+    return (self.prefill_jit if resolve(T != 1) else self.rollout_jit[end > DECODE_R_KEYS.value])(tokens.contiguous(), temperature, *positions)
 
   @staticmethod
   def from_gguf(gguf:Tensor|str|pathlib.Path, max_context:int|None=None, realize=bool(getenv("REALIZE", 0)),

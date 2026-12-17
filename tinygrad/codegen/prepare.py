@@ -4,7 +4,8 @@ from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, GroupOp, graph_rewr
 from tinygrad.uop.movement import mop_cleanup
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.helpers import prod, all_int, DEBUG, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, argsort, dedup
-from tinygrad.helpers import REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE
+from tinygrad.helpers import REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, TC_CTA_SMEM, TC_CTA_GUARD, TC_OPT, USE_TC
+from tinygrad.codegen.late.cta_smem import cta_smem_supported
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
@@ -126,6 +127,44 @@ def split_reduceop(reduce:UOp, x:UOp):
   # reduce original axes, then split
   return splitted._rop(reduce.arg[0], tuple(range(reduce.arg[1]))).contiguous()._rop(reduce.arg[0], (len(reduce.shape),))
 
+def _mop_base(u:UOp) -> UOp:
+  while u.op in GroupOp.Movement: u = u.src[0]
+  return u
+
+def _row_normed(b:UOp) -> bool:
+  # b is computed elementwise from a reduce whose result is broadcast over b (a fused RMSNorm / LayerNorm row scale). Full size
+  # reduces may feed b too (the residual h + o @ wo.T under the second norm); an unnormed product of projections (SwiGLU) is not normed
+  if b.op not in GroupOp.ALU or not all_int(b.shape): return False
+  fused = b.toposort(gate=lambda u: u.op not in {Ops.STAGE, Ops.REDUCE} and not u.has_buffer_identity())
+  return any(s.op is Ops.REDUCE and all_int(s.shape) and prod(s.shape) < prod(b.shape) for u in fused for s in u.src)
+
+# a projection weight: a realized buffer (viewed through movement ops) of at least 1024x1024 elements
+def _weight(b:UOp) -> bool: return b.has_buffer_identity() and all_int(b.shape) and prod(b.shape) >= 1024 * 1024
+
+def _swap_operand(u:UOp, a:UOp, new:UOp) -> UOp:
+  # rebuild the movement/cast/product chain from u down to operand a with a replaced by new (substitute would also rewrite new's a)
+  if u is a: return new
+  if u.op not in GroupOp.Movement and u.op not in {Ops.CAST, Ops.MUL}: return u
+  return u.replace(src=tuple(_swap_operand(s, a, new) for s in u.src))
+
+def materialize_gemm_prologue(reduce:UOp, x:UOp) -> UOp|None:
+  # TC_CTA_GUARD >= 6 (O23D): a projection whose activation operand is a fused row norm of its input runs that norm inside the GEMM
+  # prologue. cta_smem then stages the raw input but cannot load the operand fragments with ldmatrix: every fragment element is a
+  # scalar shared load, a global load of the norm scale and a convert/multiply per K step, which costs ~20 registers and 15-35% of
+  # the standalone GEMM's throughput. Realizing the normed activation first (one small elementwise kernel) gives the projection the
+  # same plain operand as a standalone GEMM, and sibling projections over the same norm (q/k/v, gate/up) share that one buffer.
+  if not (TC_CTA_SMEM.value and TC_CTA_GUARD.value >= 6 and TC_OPT.value == 1 and USE_TC.value == 1): return None
+  if reduce.arg[0] is not Ops.ADD or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]]) < 256: return None
+  mul = x
+  while mul.op in GroupOp.Movement or mul.op is Ops.CAST: mul = mul.src[0]
+  if mul.op is not Ops.MUL or mul.dtype not in (dtypes.half, dtypes.bfloat16): return None
+  a, w = (_mop_base(s) for s in mul.src)
+  if _weight(a): a, w = w, a
+  if not (_weight(w) and _row_normed(a) and isinstance(a.device, str)): return None
+  from tinygrad.device import Device
+  if not cta_smem_supported(Device.renderer_for(a.device)): return None  # from the target alone: compile may not open devices
+  return reduce.replace(src=(_swap_operand(x, a, a.contiguous()),))
+
 def resolve_function(c:UOp) -> UOp|None:
   if not c.is_inline_call: return None
   nodes = c.body.toposort()
@@ -194,6 +233,9 @@ pm_disk_copy = PatternMatcher([
 earliest_rewrites = mop_cleanup+PatternMatcher([
   # resolve allreduce (must be bottom up)
   (UPat(Ops.ALLREDUCE, src=(UPat.var("buf"),), name="red"), create_allreduce_function),
+
+  # realize a fused norm operand of a CTA-staged tensor core projection (TC_CTA_GUARD >= 6)
+  (UPat(Ops.REDUCE, name="reduce", src=(UPat.var("x"),)), materialize_gemm_prologue),
 
   # split_reduceop
   (UPat(Ops.REDUCE, name="reduce", src=(UPat.var("x"),)), split_reduceop),

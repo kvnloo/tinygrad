@@ -1,10 +1,10 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
-from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE
+from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE
+from tinygrad.helpers import TC_CTA_STAGES, VEC_EXTRA
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
@@ -288,7 +288,10 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   2 also a pointwise epilogue over that REDUCE (residual adds), 3 also pointwise operand prologues over dense loads (fused norms),
   4 also up to two REDUCEs sharing the output ranges (SwiGLU gate*up) and affine (non-dense, e.g. head-major) operand loads, for
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
-  K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest. Level >= 4 kernels the cta_smem
+  K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
+  projection realized before the GEMM (prepare materialize_gemm_prologue) so its fragments load with ldmatrix, 7 as 6 with the
+  fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles), 8 as 7 with a single GEMM retiled to 128x64 when its
+  128x128 grid leaves a mostly empty tail wave (same function). Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True
@@ -318,7 +321,9 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
 
 def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, bare) -> bool:
   # one ADD REDUCE over two output ranges and a K axis; level 4 also takes a K axis split in two by a head-major operand (k = h*hd+d)
-  if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) in ((2, 3) if level >= 4 else (2,)) and len(r.ranges) == 2): return False
+  # and an N axis split in two by a head-major store of a projection (n = h*hd+d, the attention v projection)
+  if not (r.op is Ops.REDUCE and r.arg[0] is Ops.ADD and len(r.src) in ((2, 3) if level >= 4 else (2,))): return False
+  if not (len(r.ranges) == 2 or (level >= 4 and len(r.ranges) == 3)): return False
   ks = list(r.src[1:])
   if any(i.op is not Ops.RANGE or i.src[0].op is not Ops.CONST for i in list(r.ranges)+ks): return False
   m = bare(r.src[0])
@@ -328,21 +333,20 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
     v = x.substitute({u: u.const_like(n) for u, n in env.items()}).simplify()
     return v.arg if v.op is Ops.CONST else None
   def kdense(x:UOp) -> bool:
-    # a row-major [N, K] or [K, N] PARAM load over one output range and the (possibly split) K axis
-    if len(ks) == 1: return dense(x, ks[0])
+    # a row-major [N, K] or [K, N] PARAM load, K the (possibly split) reduce axis and N one output range (a head-major pair of three)
+    if len(ks) == 1 and len(r.ranges) == 2: return dense(x, ks[0])
     if x.op is not Ops.INDEX or len(x.src) != 2 or x.src[0].op is not Ops.PARAM or set(ks) - set(x.ranges): return False
-    if len(os_:=[i for i in x.ranges if i not in ks]) != 1: return False
-    o, n = os_[0], os_[0].src[0].arg
-    k0n, k1n = ks[0].src[0].arg, ks[1].src[0].arg
-    pts = [{o: 0, ks[0]: 0, ks[1]: 0}, {o: 1, ks[0]: 0, ks[1]: 0}, {o: 0, ks[0]: 1, ks[1]: 0}, {o: 0, ks[0]: 0, ks[1]: 1},
-           {o: n-1, ks[0]: k0n-1, ks[1]: k1n-1}, {o: n//3, ks[0]: k0n//2, ks[1]: 3 % k1n}]
-    def kf(e): return e[ks[0]] * ks[1].src[0].arg + e[ks[1]]
+    if not 1 <= len(os_:=[i for i in x.ranges if i not in ks]) < len(r.ranges): return False
+    axes = os_ + ks
+    pts = [{i: int(i is j) for i in axes} for j in [None, *axes]]
+    pts += [{i: i.src[0].arg-1 for i in axes}, {i: i.src[0].arg//(n+2) for n, i in enumerate(axes)}]
+    def flat(e:dict[UOp, int], order:tuple[UOp, ...]) -> int: return functools.reduce(lambda v, i: v*i.src[0].arg + e[i], order, 0)
     vals = [at(x.src[1], e) for e in pts]
-    return any(all(v == f(e) for v, e in zip(vals, pts)) for f in (lambda e: e[o]*K + kf(e), lambda e: kf(e)*n + e[o]))
+    return any(all(v == flat(e, o) for v, e in zip(vals, pts)) for p in itertools.permutations(os_) for o in (p+tuple(ks), tuple(ks)+p))
   def affine(x:UOp) -> bool:
     return x.op is Ops.INDEX and len(x.src) == 2 and x.src[0].op is Ops.PARAM and bool(set(ks) & set(x.ranges)) and len(x.ranges) >= 2
-  def weight(x:UOp) -> bool: return kdense(x) and all(i.src[0].arg >= 1024 for i in x.ranges if i not in ks) and K >= 1024
-  relaxed = multi or len(ks) > 1
+  def weight(x:UOp) -> bool: return kdense(x) and prod(i.src[0].arg for i in x.ranges if i not in ks) >= 1024 and K >= 1024
+  relaxed = multi or len(ks) > 1 or len(r.ranges) == 3
   leaves: list[UOp] = []
   for x in m.src:
     if kdense(x):
@@ -355,7 +359,10 @@ def _gemm_reduce(r:UOp, ren:Renderer, level:int, multi:bool, dense, pointwise, b
       continue
     if level < 4 or not any(affine(l) for l in ls): return False
     relaxed = True
-  return not (relaxed and not any(weight(l) for l in leaves))
+  # the split N must belong to the weight alone: operands sharing an output range (attention P@V over heads) are batched GEMMs
+  loads = [u for u in m.toposort() if u.op is Ops.INDEX]
+  def owns(l:UOp) -> bool: return len(r.ranges) == 2 or not any(set(l.ranges) & set(o.ranges) - set(ks) for o in loads if o is not l)
+  return not (relaxed and not any(weight(l) and owns(l) for l in leaves))
 
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
@@ -623,7 +630,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
 # config affects generated programs and cache keys; context also carries compile-only behavior to workers
 to_program_config = (GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, NOOPT, EMULATED_DTYPES, USE_TC, IMAGE, DISABLE_FAST_IDIV,
                      TRANSCENDENTAL, ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TC_CTA_SMEM,
-                     TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE)
+                     TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES, VEC_EXTRA)
 to_program_context = (*to_program_config, SPEC, CHECK_OOB, DEBUG)
 def to_program_key(ast:UOp, renderer:Renderer) -> tuple:
   return (ast.key, type(renderer), renderer.target, *[x.value for x in to_program_config])
@@ -718,7 +725,8 @@ pm_resolve_linear_call = PatternMatcher([
 ])+pm_flatten_linear
 
 schedule_config = (SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, IMAGE, DEFAULT_FLOAT, DEFAULT_INT, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS,
-                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE)
+                   MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE,
+                   TC_CTA_SMEM, TC_CTA_GUARD, TC_OPT, USE_TC)  # the last four gate prepare materialize_gemm_prologue
 # (body hash, schedule config) keys cache schedules; (what compiles, config) keys cache compiled LINEARs.
 schedule_cache: dict[bytes|tuple, UOp] = {}
 def lower_sink_to_linear(call:UOp) -> UOp|None:

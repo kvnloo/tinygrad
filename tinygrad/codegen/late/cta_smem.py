@@ -11,7 +11,7 @@ from tinygrad.uop.ops import UOp, Ops, ParamArg, graph_rewrite, PatternMatcher, 
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.weak import pm_cast_const
 from tinygrad.dtype import dtypes, AddrSpace, DType
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, DEBUG, prod, dedup
+from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE, TC_CTA_STAGES, DEBUG, prod, dedup
 
 PAD_BYTES = 16    # row padding when XOR swizzle is off: keeps 16-byte alignment and spreads fragment rows over all 32 banks
 VEC_BYTES = 16    # cooperative copy width per thread (one cp.async.cg)
@@ -210,7 +210,8 @@ def _try_kgroup(base_plans:list[tuple], Ki:int, K:int, T:int, budget:int, use_sw
       expanded.append((p, lds, b0, H0, W0, H, W, R, coef[:-1] + [ck * kg], vec, pad, swiz, H * (W + pad), k_axis, step))
     if len(expanded) != len(base_plans): continue
     one_bytes = sum(x[12] * x[0].dtype.itemsize for x in expanded)
-    if (S:=next((s for s in (4, 2) if s <= K // kg and one_bytes * s <= budget), None)) is not None: return kg, S, expanded
+    stages = (TC_CTA_STAGES.value,) if TC_CTA_STAGES.value else (4, 2)
+    if (S:=next((s for s in stages if s <= K // kg and one_bytes * s <= budget), None)) is not None: return kg, S, expanded
   raise _Skip(f"shared memory over budget {budget} B")
 
 def apply_cta_smem(sink:UOp, ren) -> UOp:
@@ -385,7 +386,8 @@ def _apply(sink:UOp, ren) -> UOp:
                           p.index(gaddr(_sconst(min(st, K_blk - 1)), goff))) for p, buf, stage, copies, gaddr, *_ in bufs for goff, soff in copies]
     prev_commit = UOp.native(_COMMIT, fmt=True).call(*st_issues)
   assert prev_commit is not None
-  nxt, cur = ((r_blk + sm1) & sm1), (r_blk & sm1)
+  def ring(x:UOp) -> UOp: return x & sm1 if S & (S - 1) == 0 else x.alu(Ops.TRUNCMOD, _sconst(S))  # ring slot of K block x
+  nxt, cur = ring(r_blk + sm1), ring(r_blk)
   if r_sub is None:
     bar = UOp(Ops.BARRIER, src=(UOp.native(_WAIT.format(n=S - 2), fmt=True).call(r),))
     issues = [nat.call(buf.after(bar).index(nxt * _sconst(stage) + soff), p.index(gaddr(rnext_b, goff)))

@@ -265,8 +265,7 @@ def submit_order(lengths:dict[QueueKey, int], waits:dict[QueueKey, list[tuple[in
                  signals:dict[int, tuple[QueueKey, int]]) -> Iterator[tuple[QueueKey, int, int]]:
   # A driver can block the submitting thread behind a wait. Prefer a complete producer, shortest first.
   # For reciprocal waits, submit a prefix ending before the first unresolved wait, then reconsider the remaining queues.
-  start = dict.fromkeys(lengths, 0)
-  pending = dict(lengths)
+  start, pending = dict.fromkeys(lengths, 0), dict(lengths)
   while pending:
     def limit(q:QueueKey) -> int:
       for offset, tag in waits.get(q, []):

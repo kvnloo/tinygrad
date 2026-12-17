@@ -249,12 +249,17 @@ JIT, WINO, CAPTURING, NO_COLOR = ContextVar("JIT", 1), ContextVar("WINO", 0), Co
 TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 1), ContextVar("TC_MIN_GLOBALS", 0)
 # TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA through the O17 cp.async/ldmatrix pipeline, CUDA sm_80+
-# TC_CTA_GUARD: kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling
+# TC_CTA_GUARD: kernels TC_CTA_SMEM may retile (codegen cta_gemm_eligible); others keep TC_CTA_SMEM=0 scheduling. >= 6 also realizes a
+# fused norm operand of a tensor core projection first (codegen/prepare materialize_gemm_prologue), >= 7 also picks 128x64/64x64 CTA
+# tiles for a fused gate*up by grid size, >= 8 also retiles a single GEMM whose 128x128 grid leaves a mostly empty tail wave to 128x64
+# (both codegen/opt/heuristic _cta_smem_tiles)
 # LLM_PREFILL_TC (O30): tinygrad.llm prefill projections and attention as half tensor core GEMMs, so TC_CTA_SMEM can stage them
 TC_CTA_SMEM, TC_CTA_GUARD, LLM_PREFILL_TC = ContextVar("TC_CTA_SMEM", 0), ContextVar("TC_CTA_GUARD", 2), ContextVar("LLM_PREFILL_TC", 0)
 # O17 (TC_CTA_SMEM): TC_CTA_LDM 1 = ldmatrix.m8n8.x4/x2 fragment loads, 0 = normal smem loads; TC_CTA_SWIZZLE 1 = XOR bank-conflict-free
 # smem swizzle, 0 = +16B pad; TC_CTA_GRID_SWIZZLE 2D Group-M L2 CTA swizzle width (0 = off)
 TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE = ContextVar("TC_CTA_LDM", 1), ContextVar("TC_CTA_SWIZZLE", 1), ContextVar("TC_CTA_GRID_SWIZZLE", 8)
+TC_CTA_STAGES = ContextVar("TC_CTA_STAGES", 0)  # O17 (TC_CTA_SMEM): cp.async ring depth, 0 = auto (4, else 2)
+VEC_EXTRA = ContextVar("VEC_EXTRA", 1)  # 1: also fold the renderer's extra_vec_dtypes (CUDA: bfloat16) loads/stores into vectors
 TRANSCENDENTAL = ContextVar("TRANSCENDENTAL", 1)
 SPLIT_REDUCEOP, NO_MEMORY_PLANNER, LRU = ContextVar("SPLIT_REDUCEOP", 1), ContextVar("NO_MEMORY_PLANNER", 0), ContextVar("LRU", 1)
 REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE = ContextVar("REDUCEOP_SPLIT_THRESHOLD", 32768), ContextVar("REDUCEOP_SPLIT_SIZE", 22)
@@ -296,10 +301,12 @@ CHECK_OOB = ContextVar("CHECK_OOB", 0)
 CCACHE = ContextVar("CCACHE", 1)
 # allow tf32 to be used on NVIDIA GPUs
 ALLOW_TF32 = ContextVar("ALLOW_TF32", 0)
-# GGUF Q8_0 as split half scales and int8 values (GGUF_Q8_ALIGNED) and its matvec schedule (GGUF_Q8_SCHEDULE)
-GGUF_Q8_SCHEDULE, GGUF_Q8_ALIGNED = ContextVar("GGUF_Q8_SCHEDULE", 0), ContextVar("GGUF_Q8_ALIGNED", 0)
-# W3A matvec: MV_REUSE activation rows share one matrix load, at most MV_MAX_BATCH rows (-1 = MV_REUSE) are a matvec
-W3A, MV_REUSE, MV_MAX_BATCH = ContextVar("W3A", 0), ContextVar("MV_REUSE", 8), ContextVar("MV_MAX_BATCH", -1)
+GGUF_Q8_SCHEDULE, GGUF_Q8_ALIGNED, W3A = ContextVar("GGUF_Q8_SCHEDULE", 0), ContextVar("GGUF_Q8_ALIGNED", 0), ContextVar("W3A", 0)
+MV_REUSE, MV_MAX_BATCH = ContextVar("MV_REUSE", 8), ContextVar("MV_MAX_BATCH", -1)
+# >0: a one-token decode pads its KV prefix to a multiple of this many keys (masked), so the attention reductions can split into GROUPs
+# >0: a one-token decode also splits those keys into this many chunks and merges them with flash_decode (llm/model.py)
+# flash_decode sums R=8 partials per chunk only past DECODE_R_KEYS keys: below that their combine costs more than the PV occupancy gains
+DECODE_KV_ALIGN, DECODE_SPLITS, DECODE_R_KEYS = ContextVar("DECODE_KV_ALIGN", 16), ContextVar("DECODE_SPLITS", 64), ContextVar("DECODE_R_KEYS", 2048)
 # set to 0 to disable the scheduler cache, 2 to also persist it to disk
 SCACHE = ContextVar("SCACHE", 2)
 # allow use of atomics for embedding backward

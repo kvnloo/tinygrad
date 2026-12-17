@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Callable, Generator, cast
 import subprocess, pathlib, struct
 from dataclasses import dataclass, replace
-from tinygrad.helpers import prod, Target, EMULATED_DTYPES, CCACHE, getenv, diskcache_get, diskcache_put, unwrap, round_up
+from tinygrad.helpers import prod, Target, EMULATED_DTYPES, CCACHE, VEC_EXTRA, getenv, diskcache_get, diskcache_put, unwrap, round_up
 from tinygrad.uop.ops import Ops, UOp, sint, ssimplify, smin, GroupOp, PatternMatcher
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.renderer.tc import TensorCore
@@ -109,6 +109,8 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  # dtypes beyond the defaults whose global/local loads and stores may be folded into vectors
+  extra_vec_dtypes: tuple[DType, ...] = ()
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims
@@ -129,7 +131,8 @@ class Renderer:
   def asm(self, prg:UOp, lin:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def vector_widths(self, dt:DType) -> tuple[int, ...]:
     # element counts, widest first, that memory_coalescing may fold contiguous loads and stores of dt into
-    if dt in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s) and self.supports_float4:
+    if dt in (dtypes.float, dtypes.half, dtypes.int, dtypes.uint, *dtypes.fp8s, *(self.extra_vec_dtypes if VEC_EXTRA else ())) \
+        and self.supports_float4:
       return (8,4,2) if dt == dtypes.half and getenv("ALLOW_HALF8") else (4,2)
     return ()
   def supported_dtypes(self) -> set[DType]:

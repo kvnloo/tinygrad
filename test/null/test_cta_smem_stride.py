@@ -2,6 +2,7 @@
 # Shapes the pipeline can not tile exactly (tails, misaligned rows, fp32) must decline and render the TC_CTA_SMEM=0 kernel.
 import unittest
 from tinygrad import Tensor, dtypes
+from tinygrad.helpers import Context
 from tinygrad.codegen.late import cta_smem
 from test.null.test_cta_smem_composed import cuda_renderer, render
 
@@ -58,6 +59,13 @@ class TestCTASmemStride(unittest.TestCase):
     self.staged(gemm(K=128))
     self.assertEqual((cta_smem.LAST["kgroup"], cta_smem.LAST["stages"]), (4, 2))
 
+  def test_three_stage_ring(self):
+    # TC_CTA_STAGES=3: the ring slot of a K block is a modulo, and each block waits with one copy still in flight
+    with Context(TC_CTA_STAGES=3): src = self.staged(gemm())[1]
+    self.assertEqual(cta_smem.LAST["stages"], 3)
+    self.assertIn("cp.async.wait_group 1;", src)
+    self.assertNotIn("cp.async.wait_group 2;", src)
+
   def test_declines_render_the_unstaged_kernel(self):
     cases = {"misaligned_pitch": lambda: gemm(a_pitch=1028), "misaligned_offset": lambda: gemm(a_pitch=1028, a_off=4),
              "tail_m": lambda: gemm(M=1000), "tail_n": lambda: gemm(N=2000), "tail_k": lambda: gemm(K=1000),
@@ -71,6 +79,25 @@ class TestCTASmemStride(unittest.TestCase):
         self.assertFalse(cta_smem.LAST.get("engaged", False))
         self.assertGreater(stats["fallback"] + stats["declined"], 0)
         self.assertEqual(src, off)
+
+  def test_head_major_projection_store(self):
+    # the attention v projection stores [M, H*hd] head-major: three output ranges, N split into (head, d)
+    def proj(): return gemm(N=1024).reshape(512, 8, 128).transpose(0, 1).contiguous()
+    off = render(proj(), self.ren)[1]
+    self.assertEqual([R for R, _ in self.staged(proj())[0]], [1024, 1024])
+    cta_smem.LAST.clear()
+    stats, src = render(proj(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=2)
+    self.assertFalse(cta_smem.LAST.get("engaged", False))
+    self.assertEqual(src, off)
+
+  def test_batched_gemm_over_heads_declines(self):
+    # attention P@V shares the head range between both operands: a batched GEMM, not a projection with a split N
+    def pv(): return Tensor.empty(8, 1024, 1024, dtype=dtypes.half) @ Tensor.empty(8, 1024, 128, dtype=dtypes.half)
+    off = render(pv(), self.ren)[1]
+    cta_smem.LAST.clear()
+    stats, src = render(pv(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)
+    self.assertFalse(cta_smem.LAST.get("engaged", False))
+    self.assertEqual(src, off)
 
 if __name__ == "__main__":
   unittest.main()

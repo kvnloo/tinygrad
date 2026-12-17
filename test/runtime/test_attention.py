@@ -1,11 +1,11 @@
 import unittest, math
 import numpy as np
-from tinygrad import Tensor, dtypes, nn, UOp, TinyJit
+from tinygrad import Tensor, dtypes, nn, UOp, TinyJit, Context
 from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention,
+  sink_attention, flash_decode, Transformer,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -592,6 +592,119 @@ class TestDSpark(unittest.TestCase):
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
     np.testing.assert_array_equal(jit_spec(p_eq, q_eq, toks_s, t1).numpy(), [[2, 2, 2, 2, 0]] * 3)
     np.testing.assert_array_equal(jit_spec(logits, q_dummy, toks_g, t0).numpy(), exp_g)
+
+class TestDecodeKVAlign(unittest.TestCase):
+  def test_aligned_decode_matches_unaligned(self):
+    for sw, causal in ((0, True), (6, True), (0, False)):
+      with self.subTest(sliding_window=sw, causal=causal): self._check(sw, causal)
+
+  def _check(self, sw:int, causal:bool):
+    cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=32, sliding_window=sw, causal=causal)
+    block, sp = TransformerBlock(cfg), UOp.variable("start_pos", 0, 31)
+    Tensor.manual_seed(0)
+    x = Tensor.randn(1, 1, 8).realize()
+    block._init_state(x)
+    cache = np.random.default_rng(0).standard_normal(block.cache_kv.shape).astype(np.float32)
+    cache[:, :, :, 20:] = np.nan  # the aligned prefix reaches these never-written slots; they must not leak into the output
+    block.cache_kv.assign(Tensor(cache).cast(block.cache_kv.dtype)).realize()
+    jits = {al: TinyJit(lambda x, p: block._attention(x, (p,)).realize()) for al in (16, 0)}
+    for p in (0, 5, 15, 16, 17, 19, 3):
+      outs = []
+      for al, jit in jits.items():
+        with Context(DECODE_KV_ALIGN=al): outs.append(jit(x, sp.bind(p)).numpy())
+      self.assertTrue(np.isfinite(outs[0]).all())
+      np.testing.assert_allclose(outs[0], outs[1], atol=1e-5, rtol=1e-5)
+    self.assertEqual([j.cnt for j in jits.values()], [7, 7])
+
+class TestFlashDecode(unittest.TestCase):
+  def test_matches_fp64_sdpa(self):
+    # GQA 32/8 (Llama-3-8B) and 16/2, head_dim 128, keys padded to a multiple of 16*32 like _attention does, half K/V like the cache
+    rng = np.random.default_rng(0)
+    for H, Hkv in ((32, 8), (16, 2)):
+      for lk in (1, 15, 512, 8176, 8191):
+        with self.subTest(H=H, Hkv=Hkv, lk=lk):
+          S = (lk + 511) // 512 * 512
+          q, k, v = (rng.standard_normal(sh).astype(np.float16) for sh in ((1, H, 1, 128), (1, Hkv, S, 128), (1, Hkv, S, 128)))
+          k[:, :, lk:], v[:, :, lk:] = 0, 0  # _cache_prefix zeroes the padded keys
+          mask = np.where(np.arange(S) < lk, 0, -np.inf).reshape(1, 1, 1, S).astype(np.float16)
+          kv = (Tensor(z).reshape(1, Hkv, -1, 8, 32, 128) for z in (k, v))  # (B,Hkv,L,R,S,D) rows, as _cache_prefix splits them
+          out = flash_decode(Tensor(q), *kv, Tensor(mask)).numpy()
+          q64, k64, v64 = (z.astype(np.float64).repeat(H // Hkv, 1) if z is not q else z.astype(np.float64) for z in (q, k, v))
+          sc = q64 @ k64.transpose(0, 1, 3, 2) / math.sqrt(128) + mask
+          ref = (np.exp(sc - sc.max(-1, keepdims=True)) / np.exp(sc - sc.max(-1, keepdims=True)).sum(-1, keepdims=True)) @ v64
+          self.assertEqual(out.dtype, np.float16)
+          np.testing.assert_allclose(out.astype(np.float64), ref, atol=2e-3, rtol=2e-3)  # half output rounding, the fp32 math is ~1e-7
+
+  def test_r8_long_context_rel_l2(self):
+    # Llama-3-8B decode past 8K keys with R=8 partials per chunk, logits scaled up to an extreme peak: the float32 combine stays within
+    # rel-L2 5e-4 of fp64 (fp16 output rounding is ~2e-4), and so does R=1 on the same keys
+    rng = np.random.default_rng(1)
+    for lk, scale, R in ((8129, 1.0, 8), (8191, 8.0, 8), (8176, 30.0, 8), (8129, 8.0, 1)):
+      with self.subTest(lk=lk, scale=scale, R=R):
+        q = (rng.standard_normal((1, 32, 1, 128)) * scale).astype(np.float16)
+        k, v = (rng.standard_normal((1, 8, 8192, 128)).astype(np.float16) for _ in range(2))
+        k[:, :, lk:], v[:, :, lk:] = 0, 0
+        mask = np.where(np.arange(8192) < lk, 0, -np.inf).reshape(1, 1, 1, 8192).astype(np.float16)
+        out = flash_decode(Tensor(q), *(Tensor(z).reshape(1, 8, -1, R, 64, 128) for z in (k, v)), Tensor(mask)).numpy().astype(np.float64)
+        sc = q.astype(np.float64) @ k.astype(np.float64).repeat(4, 1).transpose(0, 1, 3, 2) / math.sqrt(128) + mask
+        e = np.exp(sc - sc.max(-1, keepdims=True))
+        ref = (e / e.sum(-1, keepdims=True)) @ v.astype(np.float64).repeat(4, 1)
+        self.assertTrue(np.isfinite(out).all())
+        self.assertLess(np.linalg.norm(out - ref) / np.linalg.norm(ref), 5e-4)
+
+  def test_decode_matches_unsplit(self):
+    # the split path under the JIT with a symbolic start_pos, including chunks entirely past start_pos and NaNs past the written keys
+    for sw, causal in ((0, True), (6, True), (0, False)):
+      for rk in (2048, 0):  # DECODE_R_KEYS=0 takes R=8 partial sums per chunk at every position, the default keeps R=1 below 2048 keys
+        with self.subTest(sliding_window=sw, causal=causal, r_keys=rk), Context(DECODE_R_KEYS=rk): self._check(sw, causal)
+
+  def _check(self, sw:int, causal:bool):
+    cfg = TransformerConfig(num_blocks=1, dim=32, hidden_dim=8, n_heads=8, n_kv_heads=2, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=256, sliding_window=sw, causal=causal)
+    block, sp = TransformerBlock(cfg), UOp.variable("start_pos", 0, 255)
+    Tensor.manual_seed(0)
+    x = Tensor.randn(1, 1, 32).realize()
+    block._init_state(x)
+    cache = np.random.default_rng(0).standard_normal(block.cache_kv.shape).astype(np.float32)
+    cache[:, :, :, 200:] = np.nan
+    block.cache_kv.assign(Tensor(cache).cast(block.cache_kv.dtype)).realize()
+    jits = {s: TinyJit(lambda x, p: block._attention(x, (p,)).realize()) for s in (8, 0)}
+    for p in (0, 14, 15, 16, 63, 64, 120, 199, 3):
+      outs = []
+      for s, jit in jits.items():
+        with Context(DECODE_KV_ALIGN=16, DECODE_SPLITS=s): outs.append(jit(x, sp.bind(p)).numpy())
+      self.assertTrue(np.isfinite(outs[0]).all())
+      np.testing.assert_allclose(outs[0], outs[1], atol=2e-3, rtol=2e-3)
+
+  def test_rollout_across_r_keys_matches_unsplit(self):
+    # Transformer serves decode with one rollout JIT per side of DECODE_R_KEYS (R=1 below, R=8 past it). Greedy decode that crosses the
+    # boundary after a prefill, with both JITs captured and replayed, picks the same tokens as the unsplit attention on the same weights
+    cfg = TransformerConfig(num_blocks=2, dim=32, hidden_dim=32, n_heads=8, n_kv_heads=2, norm_eps=1e-5, vocab_size=64, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=1024)
+    Tensor.manual_seed(0)
+    models = (Transformer(cfg), Transformer(cfg))
+    for t in nn.state.get_state_dict(models[0]).values(): t.assign(Tensor.randn(*t.shape, dtype=t.dtype)).realize()
+    nn.state.load_state_dict(models[1], nn.state.get_state_dict(models[0]))
+    prompt, temp = np.random.default_rng(0).integers(0, 64, (1, 500)).tolist(), Tensor([0.0])
+    toks: list[list[int]] = []
+    for model, splits in zip(models, (64, 0)):
+      with Context(DECODE_KV_ALIGN=16, DECODE_SPLITS=splits, DECODE_R_KEYS=512):
+        tok, out = model(Tensor(prompt, dtype=dtypes.int32), (0,), temp).item(), []
+        for p in range(500, 532):
+          out.append(tok := model(Tensor([[tok]], dtype=dtypes.int32), (p,), temp).item())
+      toks.append(out)
+    self.assertTrue(all(j.cnt >= 2 for j in models[0].rollout_jit))  # both R sides captured and replayed
+    self.assertEqual(toks[0], toks[1])
+
+class TestDecodePastContext(unittest.TestCase):
+  def test_position_past_max_context_raises(self):
+    cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=8)
+    model, sp, temp = Transformer(cfg), UOp.variable("start_pos", 0, 15), Tensor([0.0])
+    for p in (8, 15):  # in range for the variable, out of range for the 8-slot KV cache
+      with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1]], dtype=dtypes.int32), (sp.bind(p),), temp)
+    with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1, 2]], dtype=dtypes.int32), (sp.bind(7),), temp)
 
 if __name__ == '__main__':
   unittest.main()

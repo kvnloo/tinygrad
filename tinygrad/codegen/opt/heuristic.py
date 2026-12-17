@@ -3,7 +3,7 @@ from tinygrad.dtype import dtypes
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.late.cta_smem import cta_smem_supported
 from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, getenv, DEBUG, prod, dedup, TC_OPT, TC_SELECT
-from tinygrad.helpers import TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM
+from tinygrad.helpers import TC_MIN_GLOBALS, USE_TC, IMAGE, TC_CTA_SMEM, TC_CTA_GUARD, round_up
 from tinygrad.uop.ops import Ops, GroupOp, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
@@ -32,12 +32,20 @@ def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
   ]
   # a fused gate*up keeps two accumulator sets: cap the warp tile at 64 accumulators per thread (no 64x64 warp tile, no spills)
   paired = len(k.reduceops) == 2
+  # TC_CTA_GUARD >= 7: a fused gate*up takes 128x64 tiles once its grid has >= 16 CTAs per SM, else 64x64 (O23F: 5-8% faster
+  # end to end on the 32-layer Llama-3-8B prefill on A100 than the 64x128 tile picked above)
+  if paired and TC_CTA_GUARD.value >= 7: cands = [(4, 4, 2, 2, 16 * n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
   best = None
   for um, un, lm, ln, min_g in cands:
     if paired and 4 * um * un > 64: continue
     if (tk:=_try_cta_tile(k, tc_rngs, um, un, lm, ln)) is None: continue
     best = tk
-    if resolve(prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL)) >= min_g, False): break
+    if not resolve((grid:=prod(tk.full_shape[i] for i in tk.axes_of(AxisType.GLOBAL))) >= min_g, False): continue
+    # TC_CTA_GUARD >= 8: a single GEMM whose 128x128 grid leaves its last 2-CTA/SM wave under 85% full takes 128x64 tiles instead (O23I:
+    # the Llama-3-8B o and down projections at S=2048 fill 512/648 and run ~4-5% faster; qkv fills 768/864 and keeps 128x128)
+    if TC_CTA_GUARD.value >= 8 and not paired and (um, un) == (4, 8) and isinstance(grid, int) and grid < 0.85 * round_up(grid, 2 * n_sm):
+      best = _try_cta_tile(k, tc_rngs, 4, 4, 2, 2) or tk
+    break
   return best
 
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
@@ -235,11 +243,11 @@ def matvec(k:Scheduler) -> Scheduler|None:
   the next blocks of the matrix instead, since extra rows there cost more parallelism than they save.
   Returns None if the kernel isn't a matvec. """
   if not (k.ren.has_local and k.ren.has_shared and getenv("MV", 1)) or len(k.reduceops) != 1 or k.reduceop is None: return None
-  if k.reduceop.arg[0] is not Ops.ADD or not all(isinstance(s, int) for s in k.full_shape): return None
+  if k.reduceop.arg[0] is not Ops.ADD: return None
   red, rngs = k.reduce_ranges, k.rngs
   # the reduced expression must be elementwise over loads
   expr = k.reduceop.src[0].toposort(gate=lambda u: u.op is not Ops.INDEX)
-  if any(u.op not in GroupOp.Elementwise|{Ops.CONST, Ops.RANGE} for u in expr): return None
+  if any(u.op not in GroupOp.Elementwise|{Ops.CONST, Ops.RANGE, Ops.PARAM, Ops.STACK} for u in expr): return None
   loads = dedup(s for u in expr for s in u.src if s.op is Ops.INDEX)
   if any(r not in rngs for u in loads for r in u.ranges): return None
   # the matrix is the biggest load that uses both output and reduce ranges
@@ -262,7 +270,7 @@ def matvec(k:Scheduler) -> Scheduler|None:
   def row_bytes(u:UOp) -> int: return prod(r.vmax+1 for r in u.ranges if r not in rows_of)*u.dtype.itemsize
   vec_row = sum(row_bytes(u) for u in loads if not any(r in rows_of for r in u.ranges))
   mat_row = sum(row_bytes(u) for u in loads if any(r in rows_of for r in u.ranges))
-  if red_sz < getenv("MV_MIN_REDUCE", 256) or out_sz*red_sz < getenv("MV_MIN_ELEMS", 1<<16): return None
+  if red_sz < getenv("MV_MIN_REDUCE", 128) or out_sz*red_sz < getenv("MV_MIN_ELEMS", 1<<16): return None
   # a matvec has (almost) no output axes the matrix doesn't index: with M rows of activations (prefill, M > MV_MAX_BATCH) this is a
   # GEMM whose matrix reuse belongs to tensor cores / the tiled upcast+local path below, and matvec would restream the matrix M times
   if not _mv_batch_ok(prod(r.vmax+1 for r in rngs if r not in red and r not in mat.ranges)): return None
