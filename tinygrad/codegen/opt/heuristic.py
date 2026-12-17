@@ -34,17 +34,12 @@ def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
       except KernelOptError: pass
     return best
   # O17: 64x64 warp-tile multi-stage CTA tiles (4x8 MMAs = 4:1 MMA-to-ldmatrix.x4 ratio), wave-aware across A100 (108 SMs) and L4 (58 SMs)
-  is_l4 = getattr(k.ren.target, "arch", "") == "sm_89"
-  n_sm = 58 if is_l4 else 108
+  n_sm = 58 if getattr(k.ren.target, "arch", "") == "sm_89" else 108
   # 128x128_4w runs 2 CTAs/SM (8 warps/SM, 64x64 warp tile); require >=3*n_sm (1.5 full 2-CTA waves) so small-M/2048^3
   # drop to 64x128_4w (eliminating tail-wave under-occupancy while 64x128 auto-selects KG=4/BK64 full-cache-line rows).
-  cands = [
-    (4, 8, 2, 2, 3 * n_sm),   # 128x128 (4w, 64x64 warp, 2 CTAs/SM)
-    (2, 8, 2, 2, n_sm),       # 64x128  (4w, 32x64 warp, >=2 CTAs/SM)
-    (4, 4, 2, 2, n_sm),       # 128x64  (4w, 64x32 warp)
-    (2, 4, 2, 2, 1),          # 64x64   (4w, 32x32 warp)
-    (4, 4, 2, 1, 1),          # 128x32  (2w)
-  ]
+  # (upcast m, upcast n, local m, local n, min grid): 128x128 (4 warps of 64x64, 2 CTAs/SM), 64x128 (4w of 32x64, >=2 CTAs/SM),
+  # 128x64 (4w of 64x32), 64x64 (4w of 32x32), 128x32 (2w)
+  cands = [(4, 8, 2, 2, 3 * n_sm), (2, 8, 2, 2, n_sm), (4, 4, 2, 2, n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
   # a fused gate*up keeps two accumulator sets: cap the warp tile at 64 accumulators per thread (no 64x64 warp tile, no spills)
   paired = len(k.reduceops) == 2
   # TC_CTA_GUARD >= 7: a fused gate*up takes 128x64 tiles once its grid has >= 16 CTAs per SM, else 64x64 (O23F: 5-8% faster

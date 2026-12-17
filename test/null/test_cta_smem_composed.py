@@ -156,5 +156,49 @@ class TestCTASmemNormOperand(unittest.TestCase):
     y5, y6 = swiglu_down(), swiglu_down()
     self.assertEqual(gemm_kernels(y6, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)[0], gemm_kernels(y5, self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=5)[0])
 
+def kernel_sources(outs:list[Tensor], ren, **ctx) -> list[str]:
+  to_program_cache.clear()
+  with Context(**ctx):
+    with mock.patch.object(Device, "renderer_for", return_value=ren):
+      asts = [k.src[0] for k in Tensor.schedule_linear(*outs).src if k.src and k.src[0].op is Ops.SINK]
+    return [next(s.arg for s in to_program(a, ren).src if s.op is Ops.SOURCE) for a in asts]
+
+class TestCTASmemBackward(unittest.TestCase):
+  # TC_CTA_GUARD=9 realizes elementwise GEMM operands (backward casts / SiLU' products) and a GEMM fused into a row reduction
+  def setUp(self): self.ren = cuda_renderer("sm_80")
+
+  @staticmethod
+  def norm_weight_grad() -> list[Tensor]:
+    # sum over tokens of (a @ w) * b: the shape of a norm weight gradient over a dX GEMM whose input needs no gradient
+    a, w, b = (Tensor.empty(*s, dtype=dtypes.bfloat16) for s in ((512, 1024), (1024, 1024), (512, 1024)))
+    return [((a @ w).float() * b.float()).sum(0)]
+
+  @staticmethod
+  def mlp_grads() -> list[Tensor]:
+    x, w1, w2 = (Tensor.empty(*s, dtype=dtypes.bfloat16) for s in ((512, 1024), (1024, 2048), (2048, 1024)))
+    for t in (x, w1, w2): t.requires_grad = True
+    with Context(TRAINING=1): ((x @ w1).float().silu().cast(dtypes.bfloat16) @ w2).float().square().mean().backward()
+    return [x.grad, w1.grad, w2.grad]
+
+  def test_guard8_fuses_gemm_into_row_reduction(self):
+    srcs = kernel_sources(self.norm_weight_grad(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=8)
+    self.assertEqual((len(srcs), sum("mma" in s for s in srcs)), (1, 0))
+
+  def test_guard9_realizes_gemm_in_row_reduction(self):
+    srcs = kernel_sources(self.norm_weight_grad(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=9)
+    self.assertEqual(len(srcs), 2)
+    self.assertEqual([s for s in srcs if "mma" in s and "__ldm_x4" in s], srcs[:1], "the GEMM should be its own ldmatrix kernel")
+
+  def test_guard9_backward_gemms_use_ldmatrix(self):
+    s8 = [s for s in kernel_sources(self.mlp_grads(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=8) if "mma" in s]
+    s9 = [s for s in kernel_sources(self.mlp_grads(), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=9) if "mma" in s]
+    self.assertEqual(len(s8), len(s9))
+    self.assertLess(sum("__ldm_x4" in s for s in s8), len(s8))
+    self.assertTrue(all("__ldm_x4" in s for s in s9), "every forward/backward GEMM should load fragments with ldmatrix")
+
+  def test_guard9_needs_cta_smem(self):
+    for f in (self.norm_weight_grad, self.mlp_grads):
+      self.assertEqual(kernel_sources(f(), self.ren, TC_CTA_SMEM=0, TC_CTA_GUARD=9), kernel_sources(f(), self.ren, TC_CTA_SMEM=0, TC_CTA_GUARD=8))
+
 if __name__ == '__main__':
   unittest.main()

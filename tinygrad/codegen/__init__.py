@@ -284,7 +284,9 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
   projection realized before the GEMM (prepare materialize_gemm_prologue) so its fragments load with ldmatrix, 7 as 6 with the
   fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles), 8 as 7 with a single GEMM retiled to 128x64 when its
-  128x128 grid leaves a mostly empty tail wave (same function). Level >= 4 kernels the cta_smem
+  128x128 grid leaves a mostly empty tail wave (same function), 9 as 8 with every elementwise or cast GEMM operand realized
+  (backward dY*mask, bf16 casts) and a GEMM fused into a row reduction (LM-head dX into the norm weight grad) realized first, so
+  the backward projection GEMMs are plain 3-buffer kernels the CTA pass stages (prepare materialize_gemm_prologue). Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True

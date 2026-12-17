@@ -141,11 +141,17 @@ def _row_normed(b:UOp) -> bool:
 # a projection weight: a realized buffer (viewed through movement ops) of at least 1024x1024 elements
 def _weight(b:UOp) -> bool: return b.has_buffer_identity() and all_int(b.shape) and prod(b.shape) >= 1024 * 1024
 
-def _swap_operand(u:UOp, a:UOp, new:UOp) -> UOp:
+def _swap_operand(u:UOp, a:UOp, new:UOp, through=frozenset({Ops.CAST, Ops.MUL})) -> UOp:
   # rebuild the movement/cast/product chain from u down to operand a with a replaced by new (substitute would also rewrite new's a)
   if u is a: return new
-  if u.op not in GroupOp.Movement and u.op not in {Ops.CAST, Ops.MUL}: return u
-  return u.replace(src=tuple(_swap_operand(s, a, new) for s in u.src))
+  if u.op not in GroupOp.Movement and u.op not in through: return u
+  return u.replace(src=tuple(_swap_operand(s, a, new, through) for s in u.src))
+
+def _gemm_operands(reduce:UOp, x:UOp) -> tuple[UOp, UOp]|None:
+  # the two operands (movement ops stripped) of a half/bfloat16 GEMM: an ADD reduce over K >= 256 of their product
+  if reduce.arg[0] is not Ops.ADD or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]]) < 256: return None
+  while x.op in GroupOp.Movement or x.op is Ops.CAST: x = x.src[0]
+  return (_mop_base(x.src[0]), _mop_base(x.src[1])) if x.op is Ops.MUL and x.dtype in (dtypes.half, dtypes.bfloat16) else None
 
 def materialize_gemm_prologue(reduce:UOp, x:UOp) -> UOp|None:
   # TC_CTA_GUARD >= 6 (O23D): a projection whose activation operand is a fused row norm of its input runs that norm inside the GEMM
@@ -153,17 +159,29 @@ def materialize_gemm_prologue(reduce:UOp, x:UOp) -> UOp|None:
   # scalar shared load, a global load of the norm scale and a convert/multiply per K step, which costs ~20 registers and 15-35% of
   # the standalone GEMM's throughput. Realizing the normed activation first (one small elementwise kernel) gives the projection the
   # same plain operand as a standalone GEMM, and sibling projections over the same norm (q/k/v, gate/up) share that one buffer.
-  if not (TC_CTA_SMEM.value and TC_CTA_GUARD.value >= 6 and TC_OPT.value == 1 and USE_TC.value == 1): return None
-  if reduce.arg[0] is not Ops.ADD or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]]) < 256: return None
-  mul = x
-  while mul.op in GroupOp.Movement or mul.op is Ops.CAST: mul = mul.src[0]
-  if mul.op is not Ops.MUL or mul.dtype not in (dtypes.half, dtypes.bfloat16): return None
-  a, w = (_mop_base(s) for s in mul.src)
-  if _weight(a): a, w = w, a
-  if not (_weight(w) and _row_normed(a) and isinstance(a.device, str)): return None
+  if not (TC_CTA_SMEM.value and TC_CTA_GUARD.value >= 6 and TC_OPT.value == 1 and USE_TC.value == 1 and all_int(x.shape)): return None
   from tinygrad.device import Device
-  if not cta_smem_supported(Device.renderer_for(a.device)): return None  # from the target alone: compile may not open devices
-  return reduce.replace(src=(_swap_operand(x, a, a.contiguous()),))
+  # from the target alone: compile may not open devices
+  if not isinstance(x.device, str) or not cta_smem_supported(Device.renderer_for(x.device)): return None
+  if (ops:=_gemm_operands(reduce, x)) is not None:
+    a, w = ops[::-1] if _weight(ops[0]) else ops
+    if _weight(w) and _row_normed(a): return reduce.replace(src=(_swap_operand(x, a, a.contiguous()),))
+  # TC_CTA_GUARD >= 9 (O35C): the same for every elementwise GEMM operand. In the backward pass the dX/dW operands are casts of the
+  # float gradients and products with saved activations (SiLU', the norm scale): fused into the GEMM their fragments are scalar
+  # loads with a convert/multiply per element, so cta_smem can neither stage them as bf16 vectors nor load them with ldmatrix.
+  # Only unbroadcast operands: one computed over the expanded [K, M, N] product would be an M*N*K buffer, so a cast of a broadcast
+  # (a float activation saved for the weight gradient) is realized below its movement ops instead
+  for a in (o for o in ops or () if TC_CTA_GUARD.value >= 9 and (o.op in GroupOp.ALU or o.op is Ops.CAST)):
+    if 65536 <= prod((b:=_mop_base(a.src[0] if a.op is Ops.CAST else a)).shape) < prod(x.shape):
+      new = _swap_operand(a.src[0], b, b.cast(a.dtype).contiguous()) if a.op is Ops.CAST else a.contiguous()
+      return reduce.replace(src=(_swap_operand(x, a, new),))
+  # TC_CTA_GUARD >= 9 (O35C): a reduction over the rows of a GEMM output that keeps its last axis (a norm or bias weight gradient,
+  # sum over tokens of dX * x) fuses a GEMM used only there (dX of a layer whose input needs no gradient) into its K loop: each
+  # output column recomputes its dX column with scalar FMAs on CUDA cores (292.8 of 433.2 ms backward in O35). Realize the GEMM
+  if TC_CTA_GUARD.value < 9 or reduce.arg[1] >= len(x.shape) or (x.op is Ops.PERMUTE and x.marg[-1] != len(x.shape) - 1): return None
+  inner = next((s for u in x.toposort(gate=lambda u: u.op not in {Ops.STAGE, Ops.REDUCE} and not u.has_buffer_identity()) for s in u.src
+                if s.op is Ops.REDUCE and all_int(s.shape) and prod(s.shape) > prod(reduce.shape) and _gemm_operands(s, s.src[0])), None)
+  return None if inner is None else reduce.replace(src=(_swap_operand(x, inner, inner.contiguous(), frozenset(GroupOp.ALU | {Ops.CAST})),))
 
 def resolve_function(c:UOp) -> UOp|None:
   if not c.is_inline_call: return None
@@ -234,7 +252,8 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   # resolve allreduce (must be bottom up)
   (UPat(Ops.ALLREDUCE, src=(UPat.var("buf"),), name="red"), create_allreduce_function),
 
-  # realize a fused norm operand of a CTA-staged tensor core projection (TC_CTA_GUARD >= 6)
+  # realize a fused norm operand of a CTA-staged tensor core projection (TC_CTA_GUARD >= 6), or any elementwise operand and a GEMM
+  # fused into a row reduction (TC_CTA_GUARD >= 9)
   (UPat(Ops.REDUCE, name="reduce", src=(UPat.var("x"),)), materialize_gemm_prologue),
 
   # split_reduceop
