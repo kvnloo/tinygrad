@@ -1422,6 +1422,9 @@ class Transformer:
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
+    # a caller-made start_pos variable can be declared past the context; a symbolic cache slice does not bounds-check, so check the bound value
+    end = max((p.unbind()[1] for p in positions if p.is_bound_var), default=0) + (T if isinstance(T := tokens.shape[1], int) else 1)
+    if end > self.max_context: raise ValueError(f"positions end at {end}, past max_context={self.max_context}: the KV cache write would overrun")
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
   @staticmethod

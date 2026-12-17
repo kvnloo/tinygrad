@@ -5,7 +5,7 @@ from tinygrad.llm.model import (
   GatedDeltaNetBlock, SSMConfig, TransformerBlock, TransformerConfig, MLATransformerBlock, Indexer, IndexerConfig,
   HyperConnection, HCConfig, AttentionResidual, GatedResidual, PLELayer, PLEConfig, Compressor, _verify_draft, _causal_mask, _update_cache,
   _ring_k_pos, apply_rope as apply_rope_new, precompute_freqs_cis, pairwise_topk, short_conv, RelAttnConfig, RelAttentionBlock, DFlashBlock,
-  sink_attention, splitkv_decode,
+  sink_attention, splitkv_decode, Transformer,
 )
 from tinygrad.llm.gguf import GGUFPackedTable
 
@@ -623,6 +623,15 @@ class TestSplitKVDecode(unittest.TestCase):
     out = splitkv_decode(q, Tensor(poisoned), UOp.variable("sp", 0, self.N-1).bind(20), self.CH).float().numpy()
     self.assertTrue(np.isfinite(out).all())
     np.testing.assert_allclose(out, self._ref(q, kv, 20), atol=2e-3, rtol=2e-3)
+
+class TestDecodePastContext(unittest.TestCase):
+  def test_position_past_max_context_raises(self):
+    cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=8)
+    model, sp, temp = Transformer(cfg), UOp.variable("start_pos", 0, 15), Tensor([0.0])
+    for p in (8, 15):  # in range for the variable, out of range for the 8-slot KV cache
+      with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1]], dtype=dtypes.int32), (sp.bind(p),), temp)
+    with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1, 2]], dtype=dtypes.int32), (sp.bind(7),), temp)
 
 if __name__ == '__main__':
   unittest.main()
