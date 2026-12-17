@@ -636,6 +636,23 @@ class TestFlashDecode(unittest.TestCase):
           self.assertEqual(out.dtype, np.float16)
           np.testing.assert_allclose(out.astype(np.float64), ref, atol=2e-3, rtol=2e-3)  # half output rounding, the fp32 math is ~1e-7
 
+  def test_r8_long_context_rel_l2(self):
+    # Llama-3-8B decode past 8K keys with R=8 partials per chunk, logits scaled up to an extreme peak: the float32 combine stays within
+    # rel-L2 5e-4 of fp64 (fp16 output rounding is ~2e-4), and so does R=1 on the same keys
+    rng = np.random.default_rng(1)
+    for lk, scale, R in ((8129, 1.0, 8), (8191, 8.0, 8), (8176, 30.0, 8), (8129, 8.0, 1)):
+      with self.subTest(lk=lk, scale=scale, R=R):
+        q = (rng.standard_normal((1, 32, 1, 128)) * scale).astype(np.float16)
+        k, v = (rng.standard_normal((1, 8, 8192, 128)).astype(np.float16) for _ in range(2))
+        k[:, :, lk:], v[:, :, lk:] = 0, 0
+        mask = np.where(np.arange(8192) < lk, 0, -np.inf).reshape(1, 1, 1, 8192).astype(np.float16)
+        out = flash_decode(Tensor(q), *(Tensor(z).reshape(1, 8, -1, R, 64, 128) for z in (k, v)), Tensor(mask)).numpy().astype(np.float64)
+        sc = q.astype(np.float64) @ k.astype(np.float64).repeat(4, 1).transpose(0, 1, 3, 2) / math.sqrt(128) + mask
+        e = np.exp(sc - sc.max(-1, keepdims=True))
+        ref = (e / e.sum(-1, keepdims=True)) @ v.astype(np.float64).repeat(4, 1)
+        self.assertTrue(np.isfinite(out).all())
+        self.assertLess(np.linalg.norm(out - ref) / np.linalg.norm(ref), 5e-4)
+
   def test_decode_matches_unsplit(self):
     # the split path under the JIT with a symbolic start_pos, including chunks entirely past start_pos and NaNs past the written keys
     for sw, causal in ((0, True), (6, True), (0, False)):

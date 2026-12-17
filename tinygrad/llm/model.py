@@ -293,10 +293,12 @@ def flash_decode(q:Tensor, k:Tensor, v:Tensor, mask:Tensor) -> Tensor:
   s = (q.reshape(1, B, Hkv, H // Hkv, 1, 1, D).float().contiguous() * k).sum(-1) / math.sqrt(D) + mask.float().permute(3, 0, 1, 2, 4, 5)
   # m is each partial's max over L, kept finite: a partial entirely past start_pos is all -inf, and its exps must be 0, not nan. w
   # rescales each partial from its own max to the global max. With no max over R, the max and the sums over L have no broadcast axis
-  # and reduce in parallel like the R=1 kernels. For R>1, a wide kernel sums each chunk's R weighted partials before the narrow combine
-  p, w = (s - (m := s.max(0).contiguous().maximum(-1e30))).exp(), (m - m.max((-2, -1), keepdim=True)).exp()
-  num, den = w.unsqueeze(-1) * (p.unsqueeze(-1) * v).sum(0).contiguous(), (w * p.sum(0).contiguous()).sum((-2, -1))
-  return ((num.sum(-3, keepdim=True).contiguous() if v.shape[4] > 1 else num).sum((-3, -2)) / den.unsqueeze(-1)).reshape(B, H, 1, D).cast(q.dtype)
+  # and reduce in parallel like the R=1 kernels. The R*S weighted partials per (head, d) combine in two float32 sums: a wide one over R
+  # and S/16 of the chunks keeps 16 partials per (head, d), so its grid fills the GPU, then a narrow one over those 16 divides by den
+  # den sums exp(s - global max) over L, R and S in one reduce, with no separate per-partial sum to rescale
+  p, w = (s - (m := s.max(0).contiguous().maximum(-1e30))).exp(), (m - (mx := m.max((-2, -1), keepdim=True))).exp()
+  num, den = w.unsqueeze(-1) * (p.unsqueeze(-1) * v).sum(0).contiguous(), (s - mx).exp().sum((0, -2, -1))
+  return (num.unflatten(4, (-1, math.gcd(16, num.shape[4]))).sum((-4, -3)).contiguous().sum(-2) / den.unsqueeze(-1)).reshape(B, H, 1, D).cast(q.dtype)
 
 def sink_attention(q:Tensor, k:Tensor, v:Tensor, mask:Tensor|None, sink:Tensor|None) -> Tensor:
   if sink is not None:
