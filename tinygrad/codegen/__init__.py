@@ -811,8 +811,7 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
 def bitcast_to_view(ctx:tuple[dict[UOp, int], set[UOp]], bc:UOp):
   """a size-changing BITCAST of a contiguous range of a buffer (a GGUF tensor in its file) is a view of that range in the new dtype.
   Left as a value it is expanded to one load per narrow element plus shifts, which kernels can't vectorize."""
-  if bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
-  if not W3A: return None
+  if not W3A or bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
   # the view must start on an element of the new dtype
   if (cv := bc.contiguous_view()) is None or cv[0].op not in {Ops.BUFFER, Ops.EXTERN} or (cv[1]*cv[0].element_size()) % bc.dtype.itemsize: return None
   return contiguous_mops_to_view(ctx, bc, bc)

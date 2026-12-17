@@ -245,8 +245,7 @@ class _DEV(ContextVar):
 
 DEV, DEBUG, BEAM, NOOPT = _DEV("DEV", ""), ContextVar("DEBUG", 0), ContextVar("BEAM", 0), ContextVar("NOOPT", 0)
 IMAGE, FLOAT16, OPENPILOT_HACKS = ContextVar("IMAGE", 0), ContextVar("FLOAT16", 0), ContextVar("OPENPILOT_HACKS", 0)
-JIT = ContextVar("JIT", 1)
-WINO, CAPTURING, NO_COLOR = ContextVar("WINO", 0), ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
+JIT, WINO, CAPTURING, NO_COLOR = ContextVar("JIT", 1), ContextVar("WINO", 0), ContextVar("CAPTURING", 1), ContextVar("NO_COLOR", 0)
 TRAINING = ContextVar("TRAINING", 0)
 USE_TC, TC_SELECT, TC_OPT, TC_MIN_GLOBALS = ContextVar("TC", 1), ContextVar("TC_SELECT", -1), ContextVar("TC_OPT", 1), ContextVar("TC_MIN_GLOBALS", 0)
 # TC_CTA_SMEM: stage tensor core GEMM tiles in shared memory per CTA through the O17 cp.async/ldmatrix pipeline, CUDA sm_80+
@@ -265,11 +264,9 @@ NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k
 CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
 VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
 # TODO: this is broken for some indexing
-DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
-FUSE_OPTIM = ContextVar("FUSE_OPTIM", 0)
+DISABLE_FAST_IDIV, FUSE_OPTIM = ContextVar("DISABLE_FAST_IDIV", 1), ContextVar("FUSE_OPTIM", 0)
 ALLOW_DEVICE_USAGE, MAX_BUFFER_SIZE = ContextVar("ALLOW_DEVICE_USAGE", 1), ContextVar("MAX_BUFFER_SIZE", 0)
-MAX_KERNEL_BUFFERS = ContextVar("MAX_KERNEL_BUFFERS", 0)
-EMULATED_DTYPES = ContextVar("EMULATED_DTYPES", "")
+MAX_KERNEL_BUFFERS, EMULATED_DTYPES = ContextVar("MAX_KERNEL_BUFFERS", 0), ContextVar("EMULATED_DTYPES", "")
 DEFAULT_FLOAT, DEFAULT_INT = ContextVar("DEFAULT_FLOAT", "float32"), ContextVar("DEFAULT_INT", "int32")
 CAPTURE_PROCESS_REPLAY = ContextVar("CAPTURE_PROCESS_REPLAY", 0)
 def _get_cpu_count() -> int:

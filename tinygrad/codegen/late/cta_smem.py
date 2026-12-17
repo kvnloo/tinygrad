@@ -230,14 +230,13 @@ def apply_cta_smem(sink:UOp, ren) -> UOp:
 
 def _k_nests(topo:list[UOp], wmmas:list[UOp]) -> list[tuple[UOp, ...]]:
   # the K loop nest each WMMA runs in, outermost first (a split K axis orders by its RANGE arg); nests must be disjoint
-  nests = dedup(_nest(w) for w in wmmas)
+  nests = dedup(tuple(sorted([x for x in w.ranges if x.op is Ops.RANGE], key=lambda x: x.arg)) for w in wmmas)
   rngs = [u for u in topo if u.op is Ops.RANGE]
   flat = [x for nest in nests for x in nest]
   if not wmmas or not all(nests) or len(flat) != len(set(flat)) or set(flat) != set(rngs): raise _Skip("loops are not disjoint WMMA K-loop nests")
   if any(len(nest) > 2 for nest in nests): raise _Skip("K-loop nest deeper than 2")
   if any(x.src[0].op is Ops.AFTER for x in rngs): raise _Skip("loop already pipelined")
   return nests
-def _nest(w:UOp) -> tuple[UOp, ...]: return tuple(sorted([x for x in w.ranges if x.op is Ops.RANGE], key=lambda x: x.arg))
 
 def _launch(topo:list[UOp]) -> tuple[list[UOp], list[UOp], list[int], list[int], dict[UOp, np.ndarray], UOp]:
   specials = [u for u in topo if u.op is Ops.SPECIAL]
@@ -319,8 +318,7 @@ def _tile_coords(ld:UOp, b0:int, H:int, R:int, zero:dict[UOp, UOp]) -> tuple[UOp
   return (s // _sconst(R), s % _sconst(R)) if H > 1 else (_sconst(0), s)
 
 def _smem_load(br:UOp, ld:UOp, n:int, off:UOp) -> UOp:
-  return br.index(off).load() if ld.src[0].op is Ops.INDEX else _vshrink(br, off, n).load()
-def _vshrink(base:UOp, off:UOp, n:int) -> UOp: return UOp(Ops.SHRINK, src=(base, off, UOp.const(n, dtypes.weakint).cast(dtypes.int32)))
+  return br.index(off).load() if ld.src[0].op is Ops.INDEX else UOp(Ops.SHRINK, src=(br, off, UOp.const(n, dtypes.weakint).cast(dtypes.int32))).load()
 
 def _drain(sink:UOp, rsub:dict[UOp, UOp]) -> UOp:
   # hang the prologue copies off each outer K loop, and wait for the last (clamped, idle) prefetch after each loop nest

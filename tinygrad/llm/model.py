@@ -6,7 +6,7 @@ from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device,
 from tinygrad.dtype import least_upper_dtype
 from tinygrad.llm.gguf import gguf_parse, gguf_shard, GGUFPackedTable, _GGML_QUANT, find_packed
 from tinygrad.llm.hf import hf_load
-from tinygrad.renderer.cstyle import HIPRenderer
+from tinygrad.renderer.cstyle import CUDARenderer, HIPRenderer
 from tinygrad.uop.ops import Ops, resolve, smax, ssimplify
 from tinygrad.helpers import SLOP, LLM_PREFILL_TC, unwrap, round_up, ceildiv, get_child, prod
 
@@ -26,6 +26,10 @@ def _amd_target_cached(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None:
     return tuple(int(x) for x in t) if t is not None and t[0] in (9, 11, 12) and isinstance(Device[dev].renderer, HIPRenderer) else None
 
 def _amd_target(device:str|tuple[str, ...]|None) -> tuple[int, ...]|None: return _amd_target_cached(device) if SLOP else None
+
+@functools.cache
+def _cuda_sm80(d:str|tuple[str, ...]|None) -> bool:
+  with Context(ALLOW_DEVICE_USAGE=1): return isinstance(d, str) and isinstance(r := Device[d].renderer, CUDARenderer) and r.target.arch >= "sm_80"
 def amd_custom_kernels_supported(device:str|tuple[str, ...]|None) -> bool: return _amd_target(device) is not None
 
 def _shard_shape(shape:tuple[int, ...], axis:int|None, ndev:int) -> tuple[int, ...]:
@@ -165,9 +169,13 @@ class Linear(nn.Linear):
       # O30: a prefill projection is a half (or bf16) tensor core GEMM, not an f32 GEMM the tensor cores can't run: an f32 activation (the
       # norm output) is realized in half once and shared by the q/k/v and gate/up siblings, and a decoded weight (a GGUF quant expression,
       # f32) is realized in half once per prefill so the GEMM reads it as a plain operand too. Dense f32 weights keep the f32 GEMM
-      w = self.weight.cast(dtypes.half).contiguous() if any(u.op is Ops.MUL for u in self.weight.uop.toposort()) else self.weight
-      if w.dtype in (dtypes.half, dtypes.bfloat16) and x.dtype in (dtypes.float, w.dtype):
-        return (x if x.dtype == w.dtype else x.cast(w.dtype).contiguous()).linear(w.transpose(), self.bias)
+      decoded = any(u.op is Ops.MUL for u in self.weight.uop.toposort())
+      if (dt := dtypes.half if decoded else self.weight.dtype) in (dtypes.half, dtypes.bfloat16) and x.dtype in (dtypes.float, dt):
+        x = x if x.dtype == dt and not decoded else x.cast(dt).contiguous()
+        # O30B: a decoded weight's half copy reads its quant buffers after this projection's (realized) input, so the schedule decodes one
+        # layer's weights at a time instead of every layer's up front (the schedule otherwise keeps all of them live: +13 GB on an 8B Q8_0)
+        w = self.weight.uop.substitute({b: b.after(x.uop) for b in self.weight.uop.toposort() if b.op in (Ops.ALLOC, Ops.BUFFER)}, walk=True)
+        return x.linear((Tensor(w).cast(dt).contiguous() if decoded else self.weight).transpose(), self.bias)
     return super().__call__(x)
 
 class ExpertWeights:
@@ -789,6 +797,12 @@ class TransformerBlock(FFNBlock):
     sw, causal, ring = self.config.sliding_window, self.config.causal, self.ring
     assert not ring or (len(start_pos) == 1 and x.max_shape[1] + sw <= ring), "chunk too big for the SWA ring cache"
     assigned_kv = _update_cache(self.cache_kv.transpose(0, 1), Tensor.stack(k, v).transpose(0, 1), start_pos, 3, ring)
+    # O30B: a B=1 causal prefill from position 0 runs the sm_80 tensor core flash attention kernel on the KV cache (decode keeps split-KV)
+    if LLM_PREFILL_TC and SLOP and isinstance(T, int) and T >= 64 and B == 1 and start_pos == (0,) and causal and not sw and idx_mask is None \
+        and not hasattr(self, 'attn_sinks') and q.shape[-1] == 128 and self.config.max_context >= (L := round_up(T, 64)) and _cuda_sm80(x.device):
+      fa = _run_kernel("cuda_flash_attn", (L, self.config.n_heads * 128), x.device, q[0].half().pad_to(None, L, None), assigned_kv.transpose(0, 1),
+                       dtype=dtypes.half, H=self.config.n_heads, H_KV=self.config.n_kv_heads, m_blks=L // 64, n_ctx=self.config.max_context)
+      if fa is not None: return self.attn_output(fa[None, :T] * gate.sigmoid() if self.config.attn_output_gate else fa[None, :T])
     # optional custom flash attention speedup on the KV cache
     if idx_mask is None and (not sw or not causal) and not hasattr(self, 'attn_sinks') and len(start_pos) == 1 \
         and (target := _amd_target(x.device)) is not None:

@@ -292,17 +292,13 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
       raw = packed.pop(name)
       if (offset:=data.uop.contiguous_view_offset()) is None or offset%2: raw = raw.clone()
       blocks = raw.realize().reshape((-1,34) if axis is None else (n,-1,34))
-      scales = blocks[..., :2].contiguous().bitcast(dtypes.float16)
-      values = blocks[..., 2:].bitcast(dtypes.int8).contiguous()
-      Tensor.realize(scales, values)
-      split[name] = scales, values
+      split[name] = blocks[..., :2].contiguous().bitcast(dtypes.float16), blocks[..., 2:].bitcast(dtypes.int8).contiguous()
+      Tensor.realize(*split[name])
   # TODO: shard copies the full tensor to every device
   for t in packed.values(): t.realize()
   for d in devices: Device[d].allocator.free_cache()
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
-    if name in split:
-      scales, values = split[name]
-      decoded = scales.float() * values
+    if name in split: decoded = split[name][0].float() * split[name][1]
     else: decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)
     local = decoded.reshape(n, *shape[:axis], shape[axis]//n, *shape[axis+1:])

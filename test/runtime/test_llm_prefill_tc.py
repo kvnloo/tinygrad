@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from tinygrad import Tensor, dtypes
+from tinygrad import Device, Tensor, dtypes
 from tinygrad.helpers import Context
 from tinygrad.llm.model import Transformer, TransformerConfig
 from tinygrad.nn.state import get_state_dict, load_state_dict
@@ -43,6 +43,20 @@ class TestLLMPrefillTC(unittest.TestCase):
     toks, outs = Tensor(self.rng.integers(0, 97, (1, 16)).astype(np.int32)), []
     for on in (0, 1):
       with Context(LLM_PREFILL_TC=on):
+        m = Transformer(cfg)
+        load_state_dict(m, {k:Tensor(v) for k,v in sd.items()}, strict=False, verbose=False)
+        outs.append(m.forward(toks, Tensor([0.0]), 0).item())
+    self.assertEqual(outs[0], outs[1])
+
+  @unittest.skipUnless(Device.DEFAULT == "CUDA", "needs the sm_80 tensor core flash attention kernel")
+  def test_flash_attention_prefill_matches_sdpa(self):
+    # O30B: the TC flash attention prefill (S >= 64) against the SDPA prefill, same weights, same tokens
+    cfg = TransformerConfig(num_blocks=1, dim=512, hidden_dim=1024, n_heads=4, n_kv_heads=2, norm_eps=1e-5, vocab_size=97, head_dim=128,
+                            rope_theta=10000.0, rope_dim=128, v_head_dim=128, max_context=256)
+    sd = {k:self.rng.standard_normal(v.shape).astype(np.float16) * 0.05 for k,v in get_state_dict(Transformer(cfg)).items()}
+    toks, outs = Tensor(self.rng.integers(0, 97, (1, 100)).astype(np.int32)), []
+    for slop in (0, 1):
+      with Context(LLM_PREFILL_TC=1, SLOP=slop):
         m = Transformer(cfg)
         load_state_dict(m, {k:Tensor(v) for k,v in sd.items()}, strict=False, verbose=False)
         outs.append(m.forward(toks, Tensor([0.0]), 0).item())

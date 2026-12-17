@@ -1,4 +1,4 @@
-"""slopkernels: optional AMD RDNA3/RDNA4/CDNA templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
+"""slopkernels: optional AMD RDNA3/RDNA4/CDNA and CUDA sm_80 templated UIR kernels (always round-tripped through tinygrad/llm/kernels/)."""
 from __future__ import annotations
 
 import functools, hashlib, pathlib, uuid
@@ -12,7 +12,7 @@ from tinygrad.uop.ops import AxisType, Ops, ParamArg, PatternMatcher, UPat, grap
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import parse_uir, render_uir
 
-from slopkernels.src import amd as _amd, amd_gguf as _gguf
+from slopkernels.src import amd as _amd, amd_gguf as _gguf, cuda as _cuda
 
 _UIR_PM = PatternMatcher([
   (UPat(Ops.WHERE, dtype=dtypes.void, src=(UPat.var("c", dtype=dtypes.bool).logical_not(), UPat.var("t"), UPat.var("f"))),
@@ -353,6 +353,11 @@ def _b_indexer_topk() -> UOp:
   rows, N, k, dpp = _t("rows", 1, 65536), _t("N", 1, 1 << 20), _t("k", 1, 4096), _t("arch", 9, 12) >= 11
   return _amd._indexer_topk_kernel(_p(0, (rows, k), "i32"), _p(1, (rows, N), "f32"), _v(2, "n_cols"), k_out=k, dpp=dpp)
 
+def _b_cuda_fa() -> UOp:
+  H, H_KV, mb, nc = _t("H", 1, 256), _t("H_KV", 1, 256), _t("m_blks", 1, 4096), _t("n_ctx", 64, 1 << 20)
+  args = (_p(0, (mb * 64, H * 128), "f16"), _p(1, (H, mb * 64, 128), "f16"), _p(2, (2, 1, H_KV, nc, 128), "f16"))
+  return _cuda.cuda_flash_attention(*args)
+
 _BUILDERS: dict[str, Callable[[], UOp]] = {
   **{f"amd_gemv_{w}_f32": functools.partial(_b_gemv, w, "f32") for w in ("f16", "bf16", "f32")},
   "amd_gemv_quant_f32": _b_qgemv,
@@ -365,6 +370,7 @@ _BUILDERS: dict[str, Callable[[], UOp]] = {
   "amd_argmax": _b_argmax,
   "amd_loop_ctrl": _b_loop_ctrl,
   "amd_indexer_topk": _b_indexer_topk,
+  "cuda_flash_attn": _b_cuda_fa,
 }
 
 def _emit(name:str) -> str:

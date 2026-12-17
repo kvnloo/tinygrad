@@ -4,7 +4,7 @@ from tinygrad import Tensor, dtypes
 from tinygrad.uop.ops import Ops
 from tinygrad.codegen import to_program, to_program_cache
 from tinygrad.helpers import Context, Target
-from tinygrad.llm.model import Transformer, TransformerConfig
+from tinygrad.llm.model import Linear, Transformer, TransformerConfig
 from tinygrad.nn.state import get_state_dict, load_state_dict
 
 def cuda_renderer():
@@ -37,6 +37,36 @@ class TestLLMPrefillTC(unittest.TestCase):
 
   def test_off_keeps_f32_gemms(self):
     self.assertEqual([s for s in prefill_sources(0) if "cp.async" in s], [])
+
+  def test_prefill_attention_is_tensor_core_flash_attention(self):
+    # O30B: on sm_80 with slopkernels, a causal prefill from position 0 runs one mma.sync flash attention kernel over the KV cache
+    with mock.patch("tinygrad.llm.model._cuda_sm80", return_value=True), Context(SLOP=1):
+      fa = [s for s in prefill_sources(1) if "cuda_flash_attn_w4bk64" in s]
+    self.assertEqual(len(fa), 1)
+    self.assertIn("mma.sync.aligned.m16n8k16", fa[0])
+    self.assertIn("__shfl_xor_sync", fa[0])
+
+  def test_short_prefill_keeps_sdpa(self):
+    with mock.patch("tinygrad.llm.model._cuda_sm80", return_value=True), Context(SLOP=1):
+      self.assertEqual([s for s in prefill_sources(1, M=32) if "cuda_flash_attn" in s], [])
+
+  def test_decoded_weights_decode_after_their_inputs(self):
+    # O30B: each decoded (GGUF-style) weight's half copy runs after its projection input, so a prefill decodes one layer at a time
+    # instead of keeping every layer's half weights live at once
+    lins = []
+    for _ in range(3):
+      lin = Linear(64, 64, bias=False)
+      lin.weight = Tensor.empty(64, 1, dtype=dtypes.half).realize().float() * Tensor.empty(64, 64, dtype=dtypes.int8).realize().float()
+      lins.append(lin)
+    with Context(LLM_PREFILL_TC=1):
+      x = Tensor.empty(1, 32, 64)
+      for lin in lins: x = lin(x).float()
+      kerns = [k.src[1:] for k in x.schedule_linear().src if k.src and k.src[0].op is Ops.SINK]
+    def is_decode(bufs) -> bool: return any(getattr(b.dtype, "base", b.dtype) == dtypes.int8 for b in bufs)
+    # decode, GEMM, decode, GEMM, ...: no two weight decodes back to back
+    order = [is_decode(b) for b in kerns if is_decode(b) or len(b) >= 3]
+    self.assertEqual(order.count(True), 3)
+    self.assertFalse(any(a and b for a, b in zip(order, order[1:])), order)
 
 if __name__ == "__main__":
   unittest.main()
