@@ -283,7 +283,7 @@ def cta_gemm_eligible(sink:UOp, ren:Renderer, level:int) -> bool:
   projections only: one operand is a dense weight with both dims >= 1024, 5 as 4 with both sibling REDUCEs on the tensor cores in one
   K loop (postrange _apply_tc_opt) and the smaller CTA grid dim launched fastest, 6 as 5 with a fused row norm operand of a
   projection realized before the GEMM (prepare materialize_gemm_prologue) so its fragments load with ldmatrix, 7 as 6 with the
-  fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles). Level >= 4 kernels the cta_smem
+  fused gate*up CTA tile picked by grid size (opt/heuristic _cta_smem_tiles), 8 as 7 for every projection's CTA tile. Level >= 4 kernels the cta_smem
   pass cannot stage fall back to TC_CTA_SMEM=0 scheduling, so the guard only has to keep out kernels where a staged CTA tile is the
   wrong schedule"""
   if level == 0: return True

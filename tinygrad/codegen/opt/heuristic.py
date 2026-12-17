@@ -49,7 +49,10 @@ def _cta_smem_tiles(k:Scheduler, tc_rngs:list[UOp]) -> Scheduler|None:
   paired = len(k.reduceops) == 2
   # TC_CTA_GUARD >= 7: a fused gate*up takes 128x64 tiles once its grid has >= 16 CTAs per SM, else 64x64 (O23F: 5-8% faster
   # end to end on the 32-layer Llama-3-8B prefill on A100 than the 64x128 tile picked above)
-  if paired and TC_CTA_GUARD.value >= 7: cands = [(4, 4, 2, 2, 16 * n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
+  # TC_CTA_GUARD >= 8: every projection (qkv, o, down) picks the same way, a single GEMM already at >= 8 CTAs per SM, so the grid fills
+  # whole waves of the smaller tiles instead of leaving a partial tail wave of 64x128 (S=512) or 128x128 (S=2048) CTAs
+  if (paired and TC_CTA_GUARD.value >= 7) or TC_CTA_GUARD.value >= 8:
+    cands = [(4, 4, 2, 2, (16 if paired else 8) * n_sm), (2, 4, 2, 2, 1), (4, 4, 2, 1, 1)]
   best = None
   for um, un, lm, ln, min_g in cands:
     if paired and 4 * um * un > 64: continue

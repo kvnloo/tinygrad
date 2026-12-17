@@ -81,6 +81,13 @@ class TestCTASmemComposed(unittest.TestCase):
     render(swiglu(M=512, N=14336), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=6)
     self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), (64, 128))
 
+  def test_guard8_projection_tile_by_grid(self):
+    # TC_CTA_GUARD=8: a single projection GEMM takes 64x64 CTA tiles below 8 CTAs per SM and 128x64 at or above it
+    for M, bm, bn in ((512, 64, 64), (2048, 128, 64)):
+      render(Tensor.empty(M, 4096, dtype=dtypes.half)@Tensor.empty(4096, 4096, dtype=dtypes.half), self.ren, TC_CTA_SMEM=3, TC_CTA_GUARD=8)
+      self.assertTrue(cta_smem.LAST["engaged"])
+      self.assertEqual((cta_smem.LAST["tiles"][0]["H"], cta_smem.LAST["tiles"][1]["W"]), (bm, bn))
+
   def test_guard5_single_gemm_matches_guard2(self):
     a, b = Tensor.empty(1024, 1024, dtype=dtypes.half), Tensor.empty(1024, 2048, dtype=dtypes.half)
     _, src2 = render(a@b, self.ren, TC_CTA_SMEM=3)
