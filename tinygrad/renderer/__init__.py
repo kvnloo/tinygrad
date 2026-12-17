@@ -109,6 +109,7 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  extra_vec_dtypes: tuple[DType, ...] = ()
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims

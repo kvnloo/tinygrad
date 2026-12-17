@@ -144,5 +144,30 @@ class TestFloat4(unittest.TestCase):
 
     assert TestFloat4.count_float4(uops) == (1, 1)
 
+class TestCUDABFloat16Vec(unittest.TestCase):
+  @staticmethod
+  def _render_cuda(out:Tensor, opts=None) -> str:
+    from unittest import mock
+    from tinygrad.codegen import to_program_cache
+    from tinygrad.helpers import Target
+    from tinygrad.renderer.cstyle import CUDARenderer
+    with mock.patch("tinygrad.runtime.support.compiler_cuda.NVRTCCompiler", **{"return_value.compile_cached.return_value": b""}):
+      ren = CUDARenderer(Target("CUDA", arch="sm_80"))
+    to_program_cache.clear()
+    ast = out.schedule_linear().src[0].src[0]
+    if opts is not None: ast = replace_opts(ast, opts)
+    return next(u.arg for u in to_program(ast, ren).src if u.op is Ops.SOURCE)
+
+  def test_cuda_bf16_vec4_and_vec2(self):
+    src_gemv = self._render_cuda(Tensor.empty(1, 4096, dtype=dtypes.bfloat16) @ Tensor.empty(4096, 4096, dtype=dtypes.bfloat16))
+    self.assertIn("(*((nv_bfloat164*)", src_gemv)
+    a, b = Tensor.empty(2, 8, dtype=dtypes.bfloat16).realize(), Tensor.empty(2, 8, dtype=dtypes.bfloat16).realize()
+    src4 = self._render_cuda(a + b, [Opt(OptOps.SPLIT, 0, (4, AxisType.UPCAST))])
+    self.assertIn("(*((nv_bfloat164*)", src4)
+    self.assertIn("make_nv_bfloat164(", src4)
+    src2 = self._render_cuda(a + b, [Opt(OptOps.SPLIT, 0, (2, AxisType.UPCAST))])
+    self.assertIn("(*((nv_bfloat162*)", src2)
+    self.assertIn("__device__ nv_bfloat162 make_nv_bfloat162(", src2)
+
 if __name__ == '__main__':
   unittest.main()
