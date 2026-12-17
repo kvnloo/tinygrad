@@ -509,8 +509,7 @@ class ElementwiseMixin(CreationMixin):
     print(Tensor([0., math.pi/2, math.pi, 3*math.pi/2, 2*math.pi]).cos().numpy())
     ```
     """
-    self = self.cast(least_upper_float(self.dtype))
-    return ((math.pi/2)-self.cast(least_upper_dtype(self.dtype, dtypes.float32))).sin().cast(self.dtype)
+    return self.alu(Ops.COS)
 
   def exp(self) -> Self:
     """

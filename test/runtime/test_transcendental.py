@@ -1,6 +1,6 @@
 import unittest
 from tinygrad import Tensor, Device, dtypes
-from tinygrad.tensor import _to_np_dtype
+from tinygrad.tensor import _to_np_dtype, _from_np_dtype
 from tinygrad.helpers import Context, getenv, DEV, OSX
 from test.runtime.test_dtype_alu import ht, dtypes_float
 import numpy as np
@@ -11,6 +11,10 @@ settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES",
 settings.load_profile("my_profile")
 
 supported_dtypes = Device[Device.DEFAULT].renderer.supported_dtypes()
+
+def _ulp_steps(got, ref, bits:int) -> int:
+  def ordered(u): return (1 << (bits-1)) - u if u & (1 << (bits-1)) else u
+  return abs(ordered(int(got)) - ordered(int(ref)))
 
 class TestTranscendentalMath(unittest.TestCase):
   @unittest.skipUnless(dtypes.float64 in supported_dtypes, f"no float64 on {Device.DEFAULT}")
@@ -102,6 +106,41 @@ class TestFromFuzzer(unittest.TestCase):
       _test_value(-fmin * scale)
     _test_value(0)
     _test_value(0.0000009)
+
+class TestTrigReduction(unittest.TestCase):
+  # refs are correctly rounded, max_steps is the distance in ULP
+  def _check(self, fxn, cases, dtype, max_steps):
+    np_dtype, int_dtype, bits = (np.float16, np.uint16, 16) if dtype == dtypes.float16 else (np.float32, np.uint32, 32)
+    x = np.array([c[0] for c in cases], dtype=int_dtype).view(np_dtype)
+    with Context(TRANSCENDENTAL=2): got = fxn(Tensor(x, dtype=dtype)).numpy().view(int_dtype)
+    for (xh, ref), g in zip(cases, got): self.assertLessEqual(_ulp_steps(g, ref, bits), max_steps, f"{xh:#x} got {int(g):#x} want {ref:#x}")
+
+  def test_sin_cody_waite(self):
+    self._check(Tensor.sin, [(0x40490FDB, 0xB3BBBD2E), (0x40C90FDB, 0x343BBD2E), (0x41C90FDB, 0x353BBD2E), (0x41AFEDE0, 0xB5B222C4),
+                             (0x3FC25F61, 0x3F7FA687)], dtypes.float32, 3)
+
+  def test_sin_payne_hanek(self):
+    self._check(Tensor.sin, [(0x67098498, 0x337BF026), (0xE7098498, 0xB37BF026), (0x5D07BCD0, 0x33642CFE), (0x6B9976F1, 0x335E3BDF),
+                             (0x71F9BE45, 0x335DEEA9), (0x7F3DCDA0, 0x3346A3DD), (0xFF3DCDA0, 0xB346A3DD), (0x7F7FFFFF, 0xBF0599B3),
+                             (0x44FCE5F1, 0x330FD1DE)], dtypes.float32, 3)
+
+  @unittest.skipUnless(dtypes.float16 in supported_dtypes, f"no float16 on {Device.DEFAULT}")
+  def test_sin_payne_hanek_float16(self):
+    self._check(Tensor.sin, [(0x52AD, 0x12C2), (0xD2AD, 0x92C2), (0x6D8C, 0x0FE7), (0x6C29, 0x0DED), (0x6AEF, 0x0CF0)], dtypes.float16, 2)
+
+  def test_cos(self):
+    self._check(Tensor.cos, [(0x4C05E0F9, 0x3F3504E1), (0xC1BB7E31, 0xBE00000C)], dtypes.float32, 3)
+
+  def test_tan(self):
+    self._check(Tensor.tan, [(0x4096CBE4, 0xCC9FF26D)], dtypes.float32, 3)
+
+  def test_cody_waite_midpoints(self):
+    from tinygrad.codegen.decomp.transcendental import cody_waite_reduction
+    for dtype, points in ((np.float16, [1.5703125, 26.6875]), (np.float32, [1.570796251296997, 23.56194496154785])):
+      if _from_np_dtype(dtype) not in supported_dtypes: continue
+      r, q = cody_waite_reduction(Tensor(np.array(points, dtype=dtype)).uop)
+      np.testing.assert_equal(Tensor(q).numpy(), [0, 8])
+      np.testing.assert_equal(np.signbit(Tensor(r).numpy()), [False, dtype == np.float32])
 
 class TestFloat16Log2(unittest.TestCase):
   """Tests for native float16 log2 implementation (no float32 cast)"""

@@ -73,7 +73,7 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
   assert d.dtype in TRANSCENDENTAL_DTYPES
   # https://stackoverflow.com/questions/30463616/payne-hanek-algorithm-implementation-in-c/30465751#30465751
   # 190 bits of 2/pi for Payne-Hanek style argument reduction
-  two_over_pi_f = [0x00000000, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410]
+  two_over_pi_f = [0x00000000, 0x28be60db, 0x9391054a, 0x7f09d5f4, 0x7d4d3770, 0x36d8a566, 0x4f10e410, 0x7f9458ea]
 
   intermediate_dtype = dtypes.float32 if d.dtype == dtypes.float16 else d.dtype
 
@@ -86,7 +86,7 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
 
   def _take(an:UOp, offset:int, count:int=0) -> UOp:
     """an = two_over_pi_f[i+offset]"""
-    if count+offset < len(two_over_pi_f) - 1:
+    if count+offset < len(two_over_pi_f):
       an = i.ne(count).where(_take(an, offset, count=count+1), an.const_like(two_over_pi_f[count+offset]))
     return an
   def _shl_lazy(x:UOp, y:UOp): return (x.cast(dtypes.uint64) << y.cast(dtypes.uint64)).cast(dtypes.uint32)
@@ -106,22 +106,24 @@ def payne_hanek_reduction(d:UOp) -> tuple[UOp, UOp]:
   # round quotient to nearest
   q = shr(p, 62).cast(dtypes.int32)
   p = p & 0x3fffffffffffffff
-  r = (p.cast(intermediate_dtype) * (3.4061215800865545e-19)).cast(d.dtype)
+  # if fraction >= 0.5 (p >= 2^61), complement in uint64 to avoid float cancellation near k*pi/2
+  lo_half = p < 0x2000000000000000
+  r = (lo_half.where(p, 0x4000000000000000 - p).cast(intermediate_dtype) * (3.4061215800865545e-19)).cast(d.dtype)
+  return lo_half.where(r, -r), lo_half.where(q, q + 1)
 
-  # if fraction >= 0.5, r -= pi/2, q += 1
-  return (f<0.5).where(r, r - math.pi/2), (f<0.5).where(q, q + 1)
-
-def cody_waite_reduction(d:UOp) -> tuple[UOp, UOp]:
+def cody_waite_reduction(d:UOp, half_pi:bool=False) -> tuple[UOp, UOp]:
   """
-  Performs Cody-Waite Reduction: computes the reminder of `d` modulo pi/2 for the values `d` where
+  Performs Cody-Waite Reduction: computes the remainder of `d` modulo pi (or pi/2 when half_pi=True) for
       0 <= abs(d) <= 39800.0
   Returns a tuple of `(r, q)`, where the output format is the same as that of `payne_hanek_reduction`.
   """
+  s = 0.5 if half_pi else 1.0
   def _reduce_d(x:UOp, q:UOp):
     # https://github.com/shibatch/sleef/blob/4e08851f59fc2b545f9c393c6a23dfd311a26308/src/libm/sleefdp.c#L789-L823
     if x.dtype == dtypes.float64:
       # https://github.com/shibatch/sleef/blob/f6d8a841fbfddd26ce712834d4da220cd76048fb/src/common/misc.h#L77
-      PI_A, PI_B, PI_C, PI_D = 3.1415926218032836914, 3.1786509424591713469e-08, 1.2246467864107188502e-16, 1.2736634327021899816e-24
+      PI_A, PI_B = 3.1415926218032836914 * s, 3.1786509424591713469e-08 * s
+      PI_C, PI_D = 1.2246467864107188502e-16 * s, 1.2736634327021899816e-24 * s
       d = qdh * -PI_A + x
       d = q * -PI_A + d
       d = qdh * -PI_B + d
@@ -134,15 +136,22 @@ def cody_waite_reduction(d:UOp) -> tuple[UOp, UOp]:
       d = _reduce_d(x.cast(dtypes.float32), q.cast(dtypes.float32)).cast(dtypes.float16)
     else:
       # https://github.com/shibatch/sleef/blob/4e08851f59fc2b545f9c393c6a23dfd311a26308/src/libm/sleefsp.c#L464-L503
-      d = q * -3.1414794921875 + x
-      d = q * -0.00011315941810607910156 + d
-      d = q * -1.9841872589410058936e-09 + d
-      d = q * -1.2154201256553420762e-10 + d
+      d = x + q * (-3.1414794921875 * s)
+      d = d + q * (-0.00011315941810607910156 * s)
+      d = d + q * (-1.9841872589410058936e-09 * s)
     return d
 
-  m_1_pi = 0.318309886183790671537767526745028724
+  m_1_pi = 0.636619772367581343075535053490057448 if half_pi else 0.318309886183790671537767526745028724
   qdh = (d * (m_1_pi / 2.0**24)).cast(dtypes.int64).cast(d.dtype) * (2.0**24)
-  quadrant = rintk(d * m_1_pi -qdh) if d.dtype == dtypes.float64 else rintk(d * m_1_pi)
+  if d.dtype != dtypes.float64:
+    # Multiplication by a rounded reciprocal can cross a half-integer. Compare with the split midpoint instead.
+    x = (d < 0).where(-d, d).cast(dtypes.float32)
+    whole = (x * m_1_pi).cast(dtypes.int32)
+    mid = _reduce_d(x, whole.cast(dtypes.float32) + 0.5)
+    nearest = whole + (mid >= 0).cast(dtypes.int32)
+    quadrant = (d < 0).where(-nearest, nearest)
+    return _reduce_d(d.cast(dtypes.float32), quadrant.cast(dtypes.float32)).cast(d.dtype), quadrant
+  quadrant = rintk(d * m_1_pi -qdh)
   return _reduce_d(d, quadrant.cast(d.dtype)), quadrant.cast(dtypes.int32)
 
 # *** approximate sine on small angle. ***
@@ -160,8 +169,14 @@ def sin_poly_small(d:UOp, q:UOp) -> UOp:
   r = sin_poly(d)
   return r * _ifand(q, 1).where(r.const_like(-1), r.const_like(1))
 
+# approximate cosine on [-pi/4, pi/4]
+def cos_poly(d:UOp) -> UOp:
+  return polyN(d*d, [1/math.factorial(16), -1/math.factorial(14), 1/math.factorial(12), -1/math.factorial(10),
+                     1/math.factorial(8), -1/math.factorial(6), 1/math.factorial(4), -0.5, 1.0]) if d.dtype == dtypes.float64 else \
+         polyN(d*d, [2.47609005e-05, -1.3888397e-03, 4.16666418e-02, -0.5, 1.0])
+
 def sin_poly_large(d:UOp, q:UOp) -> UOp:
-  r = sin_poly(d + _ifand(q, 1).where(d.const_like(math.pi / 2), d.const_like(0)))
+  r = _ifand(q, 1).where(cos_poly(d), sin_poly(d))
   return r * _ifand(q, 2).where(r.const_like(-1), r.const_like(1))
 
 # *** toplevel functions for xsin/xlog2/xexp2 ***
@@ -187,6 +202,20 @@ def xsin(d:UOp, fast:bool=False, switch_over:float=30.0) -> UOp:
   # adjusts the sign for abs(x)
   result = result * x_sign
   # sin(Inf) = NaN, sin(-Inf) = NaN, sin(NaN) = NaN
+  return _lazy_map_numbers(d, d.const_like(math.nan), d.const_like(math.nan), d.const_like(math.nan), result)
+
+def xcos(d:UOp, fast:bool=False, switch_over:float=30.0) -> UOp:
+  """
+  Implements a 1.0 ULP approximation for Ops.COS via direct quadrant offset (q + 1) without pi/2 - x subtraction.
+  """
+  assert d.dtype in TRANSCENDENTAL_DTYPES
+  x = _lazy_map_numbers(d, d.const_like(0.0), d.const_like(0.0), d.const_like(0.0), d)
+  x_abs = (x < 0).where(-x, x)
+  r_small, q_small = cody_waite_reduction(x_abs, half_pi=True)
+  if fast: result = sin_poly_large(r_small, q_small + 1)
+  else:
+    r, q = payne_hanek_reduction(x_abs)
+    result = (x_abs < switch_over).where(sin_poly_large(r_small, q_small + 1), sin_poly_large(r, q + 1))
   return _lazy_map_numbers(d, d.const_like(math.nan), d.const_like(math.nan), d.const_like(math.nan), result)
 
 def xexp2(d:UOp) -> UOp:
@@ -283,7 +312,7 @@ def xpow_int(base:UOp, exponent:UOp, dt:DType) -> UOp|None:
 @functools.cache
 def get_transcendental_patterns(ops:tuple[Ops, ...], force_transcendental:bool) -> PatternMatcher:
   pat: list[tuple[UPat, Callable]] = []
-  for op,f in ((Ops.EXP2, xexp2), (Ops.LOG2, xlog2), (Ops.SIN, xsin)):
+  for op,f in ((Ops.EXP2, xexp2), (Ops.LOG2, xlog2), (Ops.SIN, xsin), (Ops.COS, xcos)):
     if op not in ops or force_transcendental:
       pat += [(UPat(op, dtype=TRANSCENDENTAL_DTYPES, src=(UPat.var("d"),)), f),
               (UPat(op, dtype=tuple(dt for dt in dtypes.floats if dt not in TRANSCENDENTAL_DTYPES), src=(UPat.var("d"),), name="x"),

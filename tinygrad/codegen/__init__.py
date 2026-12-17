@@ -248,7 +248,7 @@ pm_prepare_alu = PatternMatcher([
   # target integer division by 0 is undefined and both WHERE arms execute, so divide by 1 there and select the defined result
   (UPat((Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD), src=(UPat.var("a"), UPat.var("b")), name="u"), guard_zero_divisor),
   # float ALUs need a float operand: the decomps expand SIN/LOG2/EXP2 into float polynomials and assert one
-  (UPat((Ops.SIN, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
+  (UPat((Ops.SIN, Ops.COS, Ops.LOG2, Ops.EXP2, Ops.SQRT, Ops.RECIP), src=(UPat(name="x"),), name="u"),
    lambda u,x: u.replace(src=(x.cast(u.dtype),)) if x.dtype != u.dtype else None),
 ])
 

@@ -43,7 +43,11 @@ class TestTranscendentalFunctions(unittest.TestCase):
       return tuple(eval_uop(u, [(dtypes.float64, [v])]) for u in payne_hanek_reduction(loaded_value))
 
     r, q = eval_payne_hanek_reduction(12 * math.pi + 0.1)
-    np.testing.assert_allclose(r, 0.1 - math.pi / 2)
+    np.testing.assert_allclose(r, 0.1, atol=1e-7)
+    np.testing.assert_equal(q, 0)
+
+    r, q = eval_payne_hanek_reduction(12 * math.pi + 1.4)
+    np.testing.assert_allclose(r, 1.4 - math.pi / 2, atol=1e-7)
     np.testing.assert_equal(q, 1)
 
     r, q = eval_payne_hanek_reduction(12 * math.pi)
