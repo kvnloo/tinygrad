@@ -42,5 +42,22 @@ class TestLinear(unittest.TestCase):
       assert linear.packed is not None
       self.assertEqual((linear.ggml_type, linear.packed.nbytes()), (ggml_type, packed_size))
 
+class TestTransformerContextGuard(unittest.TestCase):
+  def test_position_past_max_context_raises(self):
+    from tinygrad.llm.model import Transformer, TransformerConfig
+    from tinygrad.uop.ops import UOp
+    cfg = TransformerConfig(num_blocks=1, dim=8, hidden_dim=8, n_heads=2, n_kv_heads=1, norm_eps=1e-5, vocab_size=16, head_dim=4,
+                            v_head_dim=4, rope_theta=10000, rope_dim=4, max_context=8)
+    model, sp, temp = Transformer(cfg), UOp.variable("start_pos", 0, 15), Tensor([0.0])
+    # in-bounds boundary still works
+    model(Tensor([[1]], dtype=dtypes.int32), (sp.bind(7),), temp)
+    model(Tensor([[1, 2]], dtype=dtypes.int32), (6,), temp)
+    # out-of-bounds bound UOp, int start_pos, and multi-token prefill overrun all raise ValueError
+    for p in (8, 15):
+      with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1]], dtype=dtypes.int32), (sp.bind(p),), temp)
+      with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1]], dtype=dtypes.int32), (p,), temp)
+    with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1, 2]], dtype=dtypes.int32), (sp.bind(7),), temp)
+    with self.assertRaisesRegex(ValueError, "past max_context=8"): model(Tensor([[1, 2]], dtype=dtypes.int32), (7,), temp)
+
 if __name__ == '__main__':
   unittest.main()

@@ -1415,6 +1415,10 @@ class Transformer:
     assert len(start_pos) in (1, tokens.shape[0]), "expected one shared position or one position per batch row"
     if self._position_count is None: self._position_count = len(start_pos)
     assert len(start_pos) == self._position_count, "position count is fixed for this model"
+    pos_vals = [p if isinstance(p, int) else p.unbind()[1] for p in start_pos if isinstance(p, int) or p.is_bound_var]
+    t_len = T.unbind()[1] if isinstance(T := tokens.shape[1], UOp) and T.is_bound_var else T if isinstance(T, int) else 1
+    if pos_vals and (end := max(pos_vals) + t_len) > self.max_context:
+      raise ValueError(f"positions end at {end}, past max_context={self.max_context}: the KV cache write would overrun")
     positions = tuple(UOp.variable(f"start_pos_{b}", 0, self.max_context-1).bind(p) if isinstance(p, int) else p for b, p in enumerate(start_pos))
     return (self.prefill_jit if resolve(tokens.shape[1] != 1) else self.rollout_jit)(tokens.contiguous(), temperature, *positions)
 
