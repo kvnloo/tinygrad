@@ -4,8 +4,7 @@ from dataclasses import replace
 from typing import cast
 from tinygrad.uop.ops import Ops, GroupOp, UOp, KernelInfo, graph_rewrite, AxisType, ssimplify, identity_element, axis_colors
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, ALLOW_TF32, count, Context
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD
+from tinygrad.helpers import colored, getenv, DEBUG, NOOPT, round_up, prod, ALLOW_TF32, count, Context, TC_CTA_SMEM, TC_CTA_GUARD
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError, check
 from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer

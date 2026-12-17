@@ -1,10 +1,9 @@
 from dataclasses import replace, dataclass, field
 from collections import deque
 import itertools, functools, time, inspect
-from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE
 from tinygrad.helpers import DISABLE_FAST_IDIV, TRANSCENDENTAL, SPEC, CHECK_OOB, DEBUG, VIZ, IMAGE, NOOPT, EMULATED_DTYPES, USE_TC, SCACHE, BASEDIR
 from tinygrad.helpers import ALLOW_TF32, DEFAULT_FLOAT, DEFAULT_INT, TC_SELECT, TC_OPT, TC_MIN_GLOBALS, TracingKey, Context, panic, cpu_profile, prod
-from tinygrad.helpers import TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE
+from tinygrad.helpers import GGUF_Q8_SCHEDULE, W3A, MV_MAX_BATCH, MV_REUSE, TC_CTA_SMEM, TC_CTA_GUARD, TC_CTA_LDM, TC_CTA_SWIZZLE, TC_CTA_GRID_SWIZZLE
 from tinygrad.helpers import all_same, argsort, partition, to_function_name, dedup, all_int, srccache_get, srccache_put, colored
 from tinygrad.helpers import strides_for_shape, SPLIT_REDUCEOP, OPENPILOT_HACKS, FLOAT16, RING, ALL2ALL, ALLREDUCE_CAST, NODE_NDEVS
 from tinygrad.helpers import MAX_KERNEL_BUFFERS, REDUCEOP_SPLIT_THRESHOLD, REDUCEOP_SPLIT_SIZE, RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE
@@ -811,8 +810,7 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
 def bitcast_to_view(ctx:tuple[dict[UOp, int], set[UOp]], bc:UOp):
   """a size-changing BITCAST of a contiguous range of a buffer (a GGUF tensor in its file) is a view of that range in the new dtype.
   Left as a value it is expanded to one load per narrow element plus shifts, which kernels can't vectorize."""
-  if bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
-  if not W3A: return None
+  if not W3A or bc.dtype.itemsize == bc.src[0].dtype.itemsize or bc.on_disk() or not all_int(bc.shape): return None
   # the view must start on an element of the new dtype
   if (cv := bc.contiguous_view()) is None or cv[0].op not in {Ops.BUFFER, Ops.EXTERN} or (cv[1]*cv[0].element_size()) % bc.dtype.itemsize: return None
   return contiguous_mops_to_view(ctx, bc, bc)

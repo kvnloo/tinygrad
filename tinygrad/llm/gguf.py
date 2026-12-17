@@ -300,10 +300,8 @@ def gguf_shard(entries:dict[str, tuple[Tensor, tuple[int, ...], int]], devices:t
   for t in packed.values(): t.realize()
   for d in devices: Device[d].allocator.free_cache()
   def decode(name:str, shape:tuple[int, ...], typ:int) -> Tensor:
-    if name in split:
-      scales, values = split[name]
-      decoded = scales.float() * values
-    else: decoded = ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
+    # a GGUF_Q8_ALIGNED tensor is its split fp16 scales times its int8 values
+    decoded = split[name][0].float() * split[name][1] if name in split else ggml_data_to_tensor(packed[name].flatten(), prod(shape), typ)
     if (axis:=shard_map.get(name)) is None: return decoded.reshape(shape)
     local = decoded.reshape(n, *shape[:axis], shape[axis]//n, *shape[axis+1:])
     return local.permute(*range(1, axis+1), 0, *range(axis+1, local.ndim)).reshape(shape)
