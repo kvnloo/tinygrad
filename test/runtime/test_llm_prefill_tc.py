@@ -29,6 +29,18 @@ class TestLLMPrefillTC(unittest.TestCase):
     self.assertEqual(out.dtype, dtypes.half)
     np.testing.assert_allclose(out.float().numpy(), self.x @ (s * q.astype(np.float32)).T, atol=5e-2, rtol=2e-2)
 
+  def test_prefill_gated_activation_half_sigmoid_tail(self):
+    # half sigmoid(g) flushes to 0 below g ~ -11.1 (exp(-g) overflows), Qwen2.5's large up turns the lost silu tail into a 1% FFN error
+    from types import SimpleNamespace
+    from tinygrad.llm.model import gated_activation
+    g = np.concatenate([np.full((16, 8), -12.0), self.rng.standard_normal((16, 56)) * 3], -1).astype(np.float16)
+    u = np.concatenate([np.full((16, 8), 200.0), self.rng.standard_normal((16, 56)) * 3], -1).astype(np.float16)
+    cfg = SimpleNamespace(swiglu_alpha=1.0, swiglu_limit=None, swiglu_up_bias=0.0, situ=None)
+    with Context(LLM_PREFILL_TC=1): out = gated_activation(Tensor(g)[None], Tensor(u)[None], cfg)
+    self.assertEqual(out.dtype, dtypes.half)
+    g64, u64 = g.astype(np.float64), u.astype(np.float64)
+    np.testing.assert_allclose(out.float().numpy()[0], g64 / (1 + np.exp(-g64)) * u64, atol=1e-3, rtol=2e-3)
+
   def test_decode_row_unchanged(self):
     w, x = self.rng.standard_normal((32, 64)).astype(np.float16), self.x[:, :1]
     with Context(LLM_PREFILL_TC=0): ref = linear(Tensor(w), Tensor(x)).numpy()

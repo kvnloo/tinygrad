@@ -258,9 +258,11 @@ def gated_activation(gate:Tensor, up:Tensor, config:TransformerConfig) -> Tensor
   alpha, limit, up_bias, situ = config.swiglu_alpha, config.swiglu_limit, config.swiglu_up_bias, config.situ
   if situ is not None: return (gate / situ[0]).tanh() * situ[0] * gate.sigmoid() * (up / situ[1]).tanh() * situ[1]
   if limit is not None and limit > 0: gate, up = gate.clamp(max_=limit), up.clamp(-limit, limit)
-  # TODO: remove the need for this contiguous (decode). O30: prefill keeps gate*up as one two-REDUCE tensor core GEMM (TC_CTA_GUARD >= 4)
-  act = (gate * alpha).sigmoid()
-  return gate * (act if LLM_PREFILL_TC and resolve(prod(gate.shape[:-1]) >= 16) else act.contiguous()) * (up + up_bias)
+  # TODO: remove the need for this contiguous (decode)
+  if not (LLM_PREFILL_TC and resolve(prod(gate.shape[:-1]) >= 16)): return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+  # O30: prefill keeps gate*up as one two-REDUCE tensor core GEMM (TC_CTA_GUARD >= 4). O32B: its epilogue runs in f32 and stores half,
+  # half sigmoid(g) is 0 below g ~ -11.1 (exp overflows) and Qwen2.5's |up| ~ 300 turns that lost silu tail into a 1% FFN error
+  return ((g := gate.float()) * (g * alpha).sigmoid() * (up.float() + up_bias)).cast(gate.dtype)
 
 def apply_rope(x:Tensor, freqs_cis:Tensor, interleaved:bool=False, last:bool=False) -> Tensor:
   # rotates freqs_cis.shape[-1] dims of x: the leading dims by default, the trailing dims if last=True
