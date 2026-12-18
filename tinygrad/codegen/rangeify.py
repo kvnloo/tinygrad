@@ -5,7 +5,7 @@ from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
-from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, FUSE_ATTENTION, to_tuple
+from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, FUSE_ATTENTION, MEMORY_BUDGET, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
@@ -128,10 +128,46 @@ def attention_stages(tsink:UOp) -> set[UOp]:
     fuse.update(x for x in reg if x.op is Ops.STAGE)
   return fuse
 
+# Memory budget: a stage that reduces (or has many inputs) is stored in a buffer. MEMORY_BUDGET is the peak number of bytes of such buffers the
+# scheduler may keep live; stages it cannot fit are left inlined, so their consumers recompute them (rematerialization, e.g. layer activations
+# kept for backward). Which stages to recompute is searched on a liveness model of the stage graph, not guessed: every trial is one cheap
+# count pass, and a stage is only recomputed when the model peak drops. Recompute never nests (a stage that reads a recomputed stage is kept),
+# so a deep net recomputes one layer per consumer instead of the whole forward chain per reduce. Inlining a reduce can force a later stage
+# to be stored, which is why a greedy walk-order choice raised the peak; the model sees that cost, a guess does not.
+def stage_bytes(x:UOp) -> int: return x.max_numel() * x.dtype.itemsize
+
 @dataclass
 class CountCtx:
   fuse: set[UOp]
+  remat: frozenset[int] = frozenset() # visit ordinals of the stages to recompute
+  nvisit: int = 0
+  ordinal: dict[UOp, int] = field(default_factory=dict) # stored stage -> visit ordinal
+  stored: dict[int, int] = field(default_factory=dict) # ordinal -> bytes of a stored stage
+  last_read: dict[int, int] = field(default_factory=dict) # ordinal -> visit step of the last node reading that stored stage
+  cands: list[int] = field(default_factory=list) # stages that were stored and could be recomputed instead
+  recomputed: set[UOp] = field(default_factory=set) # nodes whose inline region contains a recomputed stage
   counts: dict[UOp, tuple] = field(default_factory=dict)
+
+def peak_bytes(ctx:CountCtx) -> int:
+  # a stored stage is live from its own step to its last reader. Stages nobody reads are outputs, held outside the planned memory
+  live = [(o, ctx.last_read[o], n) for o, n in ctx.stored.items() if ctx.last_read.get(o, o) > o]
+  return max((sum(n for lo, hi, n in live if lo <= t <= hi) for t in ctx.stored), default=0)
+
+def plan_remat(tsink:UOp, fuse:set[UOp], budget:int) -> frozenset[int]:
+  def trial(remat:frozenset[int]) -> CountCtx:
+    ctx = CountCtx(fuse, remat)
+    graph_rewrite(tsink, pm_count_buffers, ctx=ctx, walk=True, name="plan memory")
+    return ctx
+  remat:frozenset[int] = frozenset()
+  ctx = trial(remat)
+  peak = peak_bytes(ctx)
+  while peak > budget:
+    best = min(((peak_bytes(t), c) for c in ctx.cands if c not in remat for t in [trial(remat | {c})]), default=None)
+    if best is None or best[0] >= peak: break
+    peak, c = best
+    remat = remat | {c}
+    ctx = trial(remat)
+  return remat
 
 def count_srcs(ctx, op, src):
   buffers, reduce = [], False
@@ -142,8 +178,20 @@ def count_srcs(ctx, op, src):
 
 def count_buffers(ctx, x:UOp):
   buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
-  if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce) and x not in ctx.fuse:
-    x = x.replace(arg=replace(x.arg, removable=False))
+  if x.op is Ops.STAGE and x.arg is not None:
+    n, ctx.nvisit = ctx.nvisit, ctx.nvisit + 1
+    if (len(buffers) > 3 or reduce) and x not in ctx.fuse:
+      glob = x.arg.addrspace is AddrSpace.GLOBAL
+      if glob and n in ctx.remat and not any(s in ctx.recomputed for s in x.src): ctx.recomputed.add(x)
+      else:
+        x = x.replace(arg=replace(x.arg, removable=False))
+        if glob:
+          ctx.ordinal[x] = n
+          ctx.stored[n] = stage_bytes(x)
+          if not any(s in ctx.recomputed for s in x.src): ctx.cands.append(n)
+  for b in buffers:
+    if b in ctx.ordinal: ctx.last_read[ctx.ordinal[b]] = ctx.nvisit
+  if x not in ctx.recomputed and any(s in ctx.recomputed and not kernel_boundary(s) for s in x.src): ctx.recomputed.add(x)
   if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
     buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
@@ -229,7 +277,9 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
-  tsink = graph_rewrite(tsink, pm_count_buffers, ctx=CountCtx(attention_stages(tsink)), walk=True, name="count buffers")
+  fuse = attention_stages(tsink)
+  remat = plan_remat(tsink, fuse, MEMORY_BUDGET.value) if MEMORY_BUDGET else frozenset()
+  tsink = graph_rewrite(tsink, pm_count_buffers, ctx=CountCtx(fuse, remat), walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 

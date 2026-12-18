@@ -258,6 +258,7 @@ NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k
 CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
 VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
 FUSE_ATTENTION = ContextVar("FUSE_ATTENTION", 0) # fuse softmax(q@k^T)@v into one kernel (recomputes q@k^T, see codegen/rangeify.py)
+MEMORY_BUDGET = ContextVar("MEMORY_BUDGET", 0) # peak bytes of stored stages, recompute the rest (0=off)
 # TODO: this is broken for some indexing
 DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
 FUSE_OPTIM = ContextVar("FUSE_OPTIM", 0)
