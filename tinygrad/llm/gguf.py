@@ -7,6 +7,9 @@ from tinygrad.dtype import dtypes
 from tinygrad.helpers import prod, round_up
 from tinygrad.nn.state import TensorIO
 from tinygrad.uop.ops import Ops, UOp
+from tinygrad.llm import packed
+
+_PACKED = {2: packed.Q4_0, 8: packed.Q8_0, 39: packed.MXFP4}  # ggml types lowered by the generic PackedFormat decoder
 
 # ggml packs each iq grid entry as N bytes (N=4 for uint32 grids, N=8 for uint64 grids) in a single word. See ggml-common.h.
 def _ggml_iq_grid(device: str|tuple[str, ...]|None, grid: tuple[int, ...], grid_shape: tuple[int, int]) -> Tensor:
@@ -51,7 +54,9 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
   if (nelements_nbytes := _GGML_QUANT.get(ggml_type)) is not None:
     from tinygrad.runtime.autogen import ggml_common as _ggml
     blocks = t[:(n//nelements_nbytes[0])*nelements_nbytes[1]].reshape((-1, nelements_nbytes[1])).contiguous()
-    if ggml_type == 2: return (q_to_uint8(blocks[:,2:], 4).bitcast(dtypes.int8) - 8) * blocks[:,:2].bitcast(dtypes.float16).cast(dtypes.float32)
+    if (fmt := _PACKED.get(ggml_type)) is not None:
+      out = fmt.decode(blocks)
+      return out.flatten(-2) if ggml_type == 39 else out  # MXFP4 historically returned flat
     if ggml_type == 3:
       d, m = (blocks[:,s:s+2].bitcast(dtypes.float16).cast(dtypes.float32) for s in [ 0, 2 ])
       return q_to_uint8(blocks[:,4:], 4).bitcast(dtypes.int8) * d + m
@@ -61,7 +66,6 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       qh = q_to_uint8(blocks[:,qh_off:qh_off+4], 1).reshape((-1, 8, 4)).transpose(-1, -2).flatten(-2).bitcast(dtypes.int8)
       q = q_to_uint8(blocks[:,qh_off+4:], 4).bitcast(dtypes.int8) + qh * 16
       return q * d + (blocks[:,2:4].bitcast(dtypes.float16).cast(dtypes.float32) if ggml_type == 7 else -16 * d)
-    if ggml_type == 8: return blocks[:,:2].bitcast(dtypes.float16).cast(dtypes.float32) * blocks[:,2:].bitcast(dtypes.int8)
     # Q2_K: 256 elements per 84-byte block (scales:16, qs:64, d:2, dmin:2)
     if ggml_type == 10:
       d, dmin = (blocks[:,i:i+2].bitcast(dtypes.float16).cast(dtypes.float32).unsqueeze(-1) for i in [80, 82])
@@ -169,15 +173,10 @@ def ggml_data_to_tensor(t: Tensor, n: int, ggml_type: int) -> Tensor:
       grid = _ggml_iq_grid(t.device, _ggml.iq1s_grid, (2048, 8))[q].reshape((-1, 8, 2, 2, 8))
       grid = (grid > 127).where(grid - 256, grid)
       return (dl * (grid + delta)).flatten(-4)
-    if ggml_type in (39, 40):
-      if ggml_type == 39:
-        e = blocks[:, :1].cast(dtypes.uint32)
-        small_bits = Tensor.const((0x00200000, 0x00400000), dtypes.uint32).to(t.device, force=True)[e.clip(0, 1).cast(dtypes.int32)] # e < 2
-        d, codes = (e < 2).where(small_bits, (e - 1) * 0x00800000).bitcast(dtypes.float32), blocks[:, 1:]
-      else:
-        e = blocks[:, :4].cast(dtypes.uint32).unsqueeze(-1)
-        normal = (((e >> 3 & 0xF) + 119) << 23 | (e & 7) << 20).bitcast(dtypes.float32)
-        d, codes = (e == 0x7F).where(0, (e & 0x78 == 0).where((e & 7).cast(dtypes.float32) * 2**-10, normal)), blocks[:, 4:].reshape(-1, 4, 8)
+    if ggml_type == 40:
+      e = blocks[:, :4].cast(dtypes.uint32).unsqueeze(-1)
+      normal = (((e >> 3 & 0xF) + 119) << 23 | (e & 7) << 20).bitcast(dtypes.float32)
+      d, codes = (e == 0x7F).where(0, (e & 0x78 == 0).where((e & 7).cast(dtypes.float32) * 2**-10, normal)), blocks[:, 4:].reshape(-1, 4, 8)
       fp4_lut = Tensor.const(_ggml.kvalues_mxfp4, dtypes.float32).to(t.device, force=True)
       return (fp4_lut[q_to_uint8(codes, 4)] * d).flatten(-2)
     if ggml_type == 41:
