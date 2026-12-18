@@ -257,6 +257,7 @@ RING_ALLREDUCE_THRESHOLD, LATE_ALLREDUCE = ContextVar("RING_ALLREDUCE_THRESHOLD"
 NODE_NDEVS = ContextVar("NODE_NDEVS", 0) # gpus per node, the nodes cabled gpu k to gpu k
 CACHELEVEL, IGNORE_BEAM_CACHE = ContextVar("CACHELEVEL", 2), ContextVar("IGNORE_BEAM_CACHE", 0)
 VALIDATE_WITH_CPU = ContextVar("VALIDATE_WITH_CPU", 0)
+FUSE_ATTENTION = ContextVar("FUSE_ATTENTION", 0) # fuse softmax(q@k^T)@v into one kernel (recomputes q@k^T, see codegen/rangeify.py)
 # TODO: this is broken for some indexing
 DISABLE_FAST_IDIV = ContextVar("DISABLE_FAST_IDIV", 1)
 FUSE_OPTIM = ContextVar("FUSE_OPTIM", 0)

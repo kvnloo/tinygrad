@@ -1,11 +1,11 @@
-import itertools, sys
+import itertools, math, sys
 from dataclasses import dataclass, field, replace
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, GroupOp, Ops, graph_rewrite, KernelInfo, BottomUpGate, resolve, sint, AddrSpace
 from tinygrad.uop.ops import AxisType, rewrite_group, SENTINEL, StageOpts
 from tinygrad.uop.symbolic import symbolic, invalid_pat
 from tinygrad.uop.spec import type_verify, spec_kernel_graph
 from tinygrad.codegen.simplify import pm_reduce_simplify
-from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, to_tuple
+from tinygrad.helpers import dedup, VIZ, SPEC, MAX_KERNEL_BUFFERS, FUSE_ATTENTION, to_tuple
 from tinygrad.codegen.prepare import pm_views
 from tinygrad.codegen.indexing import apply_movement_op
 
@@ -99,21 +99,55 @@ def split_graph(src:UOp, device=None) -> UOp:
 
 def buffer_limit(d:str|tuple[str, ...]|None) -> int: return MAX_KERNEL_BUFFERS.value or {'WEBGPU':8}.get(str(to_tuple(d)[0]).split(":")[0], 0)
 
+# softmax(Q@K^T)@V is a chain of dependent reduces (matmul -> max -> sum -> matmul), and every reduce used to force a store, so the
+# score matrix went through memory. Inside this shape the stages stay inlined and the chain becomes one kernel. Inlining recomputes the
+# Q@K^T dot product in each later reduce, so it is only a win when that contraction is short. Opt-in (FUSE_ATTENTION=1): measured 2.0-2.8x
+# SLOWER than the 4-kernel schedule on untuned CPU (S=128..1024, D=64); flip the default once a GPU measurement shows a win.
+ATTN_MAX_D = 128
+
+def reduce_numel(r:UOp) -> int: return math.prod(int(g.src[0].vmax) for g in r.src[1:])
+
+def attention_stages(tsink:UOp) -> set[UOp]:
+  if not FUSE_ATTENTION: return set()
+  topo = tsink.toposort()
+  if not any(x.op is Ops.EXP2 for x in topo): return set()
+  def region(r:UOp): return r.toposort(gate=lambda x: not kernel_boundary(x))
+  fuse: set[UOp] = set()
+  for r in topo:
+    if r.op is not Ops.REDUCE or r.arg[0] is not Ops.ADD: continue
+    reg = region(r)
+    inner = [x for x in reg if x.op is Ops.REDUCE and x is not r]
+    adds, maxs = [x for x in inner if x.arg[0] is Ops.ADD], [x for x in inner if x.arg[0] is Ops.MAX]
+    # rowsum of exp, row max, and a leaf matmul (a reduce with no reduce below it)
+    sums = [x for x in adds if any(y.op is Ops.EXP2 for y in region(x))]
+    # the contraction (matmul) feeding the max: an ADD reduce with no reduce below it. A softmax over plain data (cross entropy) has none
+    leaves = [x for x in adds if not any(y.op is Ops.REDUCE and y is not x for y in region(x)) and any(x in region(m) for m in maxs)]
+    if not (sums and maxs and leaves): continue
+    # a softmax over the contracted axis: sum, max and the outer reduce all run over the same number of keys
+    if any(reduce_numel(x) != reduce_numel(r) for x in sums+maxs) or any(reduce_numel(x) > ATTN_MAX_D for x in leaves): continue
+    fuse.update(x for x in reg if x.op is Ops.STAGE)
+  return fuse
+
+@dataclass
+class CountCtx:
+  fuse: set[UOp]
+  counts: dict[UOp, tuple] = field(default_factory=dict)
+
 def count_srcs(ctx, op, src):
   buffers, reduce = [], False
   for s in src:
     if kernel_boundary(s) or s.is_variable: buffers.append(s)
-    else: buffers, reduce = buffers + ctx[s][0], reduce or ctx[s][1]
+    else: buffers, reduce = buffers + ctx.counts[s][0], reduce or ctx.counts[s][1]
   return dedup(buffers), reduce or (op is Ops.REDUCE and buffers)
 
 def count_buffers(ctx, x:UOp):
   buffers, reduce = count_srcs(ctx, x.op, (prev_src:=x.src_without_body))
-  if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce):
+  if x.op is Ops.STAGE and x.arg is not None and (len(buffers) > 3 or reduce) and x not in ctx.fuse:
     x = x.replace(arg=replace(x.arg, removable=False))
   if x.op in GroupOp.Elementwise|{Ops.STACK} and len(buffers) >= buffer_limit(x.device) > 0:
     x = x.replace(src=tuple(split_graph(s) if s.op in GroupOp.Elementwise|{Ops.STACK} and not s.is_virtual else s for s in x.src))
     buffers, reduce = count_srcs(ctx, x.op, tuple(ss if ss is sp else ss.buf_uop for ss,sp in zip(x.src, prev_src)))
-  ctx[x] = (buffers, reduce)
+  ctx.counts[x] = (buffers, reduce)
   return x
 
 pm_count_buffers = PatternMatcher([(UPat(GroupOp.All, name="x"), count_buffers)])
@@ -195,7 +229,7 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_convert_ranges+pm_push_ranges, bottom_up=True, name="push ranges")
   tsink = graph_rewrite(tsink, pm_simplify_graph+pm_views+symbolic+pm_reduce_simplify, name="simplify graph")
 
-  tsink = graph_rewrite(tsink, pm_count_buffers, ctx={}, walk=True, name="count buffers")
+  tsink = graph_rewrite(tsink, pm_count_buffers, ctx=CountCtx(attention_stages(tsink)), walk=True, name="count buffers")
   tsink = graph_rewrite(tsink, pm_stage_to_store+pm_push_ranges, ctx=next(UOp.unique_num), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_split_kernels, bottom_up=True, name="split kernels")
 
